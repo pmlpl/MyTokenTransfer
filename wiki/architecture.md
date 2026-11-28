@@ -72,13 +72,14 @@
 | 5 | 同上 | 查 `channels` 表：`virtual_model == model AND is_active`，找不到 404 |
 | 6 | 同上 | 判断是否生图渠道（`relay/capabilities.py` 的特征词表，如 `image/img/t2i/dall-e/sora/flux/midjourney/sensenova-u/seedream`）→ 是则转 `route_image_generations(..., wrap_as_chat=True)` |
 | 7 | `relay/gateway.py` | 拉通道的 Tier 结构 + 模型映射，调 balancer 生成有序 `(tier, key)` 尝试序列 |
-| 8 | `relay/token_bucket.py` | 对 `(key, 原生模型)` 取令牌；取不到就换下一把 key（**不会硬失败**） |
-| 9 | `relay/gateway.py` | httpx 直连上游；请求体里的 `model` 换成**原生模型名**（经 `model_mappings` 映射） |
-| 10 | `relay/errors.py` | 失败时分类：限流 / 额度 / 认证 / 其他 → 交给 balancer 标状态 |
-| 11 | `relay/balancer.py` | 按分类标记 key 或 `(key, 模型)` 或整个 tier 冷却，返回下一个候选 |
-| 12 | 循环 8–11 | 直到成功、或五级兜底全部用尽 → 503 |
-| 13 | `relay/accounting.py` | 用**独立 DB 会话**写 `call_logs`（含 tokens / cost / 延迟 / 状态）—— 独立会话是为了应对「流式响应中途客户端断开、主会话已关闭」 |
-| 14 | 响应 | 非流式：直接返回上游 JSON；流式：SSE 逐块透传，结束后补写日志 |
+| 8 | `relay/gateway.py: _wait_for_slot` | **账号获取阶段排队**（2026-11-28）：全部候选被账号冷却/模型池冷却/RPM 桶/TPM 窗口挡住时，0.5s 轮询等最早恢复的槽位（预算 25s）；拿到槽位才进第 9 步，预算耗尽立即 429 + `Retry-After`。流式与非流式一律生效，且发生在开流之前 |
+| 9 | `relay/token_bucket.py` | 对 `(key, 原生模型)` 取令牌；取不到就换下一把 key（**不会硬失败**） |
+| 10 | `relay/gateway.py` | httpx 直连上游；请求体里的 `model` 换成**原生模型名**（经 `model_mappings` 映射） |
+| 11 | `relay/errors.py` | 失败时分类：限流 / 额度 / 认证 / 其他 → 交给 balancer 标状态 |
+| 12 | `relay/balancer.py` | 按分类标记 key 或 `(key, 模型)` 或整个 tier 冷却，返回下一个候选 |
+| 13 | 循环 9–12 | 直到成功、或五级兜底全部用尽 → 503 |
+| 14 | `relay/accounting.py` | 用**独立 DB 会话**写 `call_logs`（含 tokens / cost / 延迟 / 状态）—— 独立会话是为了应对「流式响应中途客户端断开、主会话已关闭」 |
+| 15 | 响应 | 非流式：直接返回上游 JSON；流式：SSE 逐块透传，结束后补写日志 |
 
 > 关键设计：`balancer` **完全不碰 HTTP**，只做「选谁、标记谁」；`gateway` 负责 HTTP 编排。这个切分（`refactor(relay): 拆 gateway 到 balancer + accounting`）是后来五级兜底能持续演进而没有变成一坨 if-else 的前提。
 
@@ -227,8 +228,8 @@ frontend/src/
 
 | 约束 | 影响 | 出路 |
 | --- | --- | --- |
-| 冷却/令牌桶状态在单进程内存（`_tier_rate_limited_until`、`token_bucket._buckets`） | 多副本部署时各副本各有一份；重启丢冷却态 | 搬到 Redis（配置缓存已接线，冷却态待迁移） |
-| Redis 仅缓存配置 | ModelMapping / ModelPricing 已缓存；冷却态和令牌桶仍在内存 | 后续把 `_tier_rate_limited_until` / `token_bucket._buckets` 也搬到 Redis |
+| 冷却/令牌桶状态在单进程内存（`_account_rate_limited_until`、`_model_quota_limited_until`、`token_bucket._buckets`，排队计数 `gateway._queue_waiters`） | 多副本部署时各副本各有一份；重启丢冷却态 | 搬到 Redis（配置缓存已接线，冷却态待迁移） |
+| Redis 仅缓存配置 | ModelMapping / ModelPricing 已缓存；冷却态和令牌桶仍在内存 | 后续把 `_account_rate_limited_until` / `_model_quota_limited_until` / `token_bucket._buckets` 也搬到 Redis |
 | 未引入格式翻译层 | 只支持 OpenAI 兼容请求体；原生 Anthropic / Gemini 请求格式需客户端自行转换 | 需要时引入 LiteLLM 或自写转换 |
 | 缓存亲和基于消息前缀哈希 | 4096 字符预算；同一 system + 开头消息的会话会聚到同一 key（这是**特性**，用于共享前缀缓存） | 无需改；但要知道会话分布不均属预期 |
 | 无 LICENSE | 默认保留所有权利 | 补 `LICENSE` + `pyproject.toml` 的 `license` 字段 |

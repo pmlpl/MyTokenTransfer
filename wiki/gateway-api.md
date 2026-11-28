@@ -88,6 +88,22 @@ Auth     : Authorization: Bearer <GATEWAY_TOKEN>
   - Vite dev proxy：`proxy.on('proxyRes')` 里删掉 `content-encoding`，不缓冲
   - `accounting.py` 用**独立 DB 会话**写日志 —— 客户端中途断开、主会话已关也能落库
 
+### 429 与排队等槽位（限流行为）
+
+上游账号全部限流时，网关**不会立即** 429：请求先在网关内排队（预算默认 25 秒，0.5 秒一轮轮询等最早恢复的账号），拿到槽位再转发；预算耗尽或排队已满才返回：
+
+```
+HTTP/1.1 429
+Retry-After: 20
+
+{"error": {"message": "上游账号均已限流，请 20 秒后重试", "type": "rate_limited"}}
+```
+
+- **`Retry-After` 必带**（整数秒）：能算出剩余等待就按剩余给（指向最早可用的槽位），算不出填 20。客户端按这个头定重试节奏即可，无需自己猜退避。
+- **响应体结构不变**：`{error:{message,type}}`，`type` 恒为 `rate_limited`；`message` 会说明被什么挡住（账号限流 / 模型额度 / 请求条数 / token 预算 / 排队已满）。
+- **流式调用同样生效**：`stream=true` 要么等待后正常出流，要么在开流**之前** 429 + `Retry-After`——绝不会「先 200 开流再中途断流」。
+- 429 的全部触发：排队预算耗尽（`MTT_RELAY_QUEUE_WAIT_BUDGET`，默认 25s）、同时排队超上限（`MTT_RELAY_QUEUE_MAX`，默认 32）、TPM/RPM 事前预算等不到。机制细节见 [scheduling.md](scheduling.md) §2 ⑤。
+
 ### 生图渠道自动分发（本项目特有的行为）
 
 如果该通道的 `virtual_model` 或 `name` 含生图特征词，`/v1/chat/completions` **不会**报错，而是自动改走生图接口，并把图片 URL 包装成聊天响应返回：
