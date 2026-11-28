@@ -36,7 +36,10 @@ COPY alembic      ./alembic
 COPY alembic.ini  ./
 COPY entrypoint.sh ./entrypoint.sh
 
-RUN chmod +x ./entrypoint.sh
+# Windows 工作区检出常把脚本带成 CRLF，shebang 会变成 `#!/bin/sh\r`，
+# 容器启动时报 "exec ./entrypoint.sh: no such file or directory"（内核找不到解释器）。
+# .gitattributes 已声明 eol=lf，这里再兜一层，保证不管源码树怎么来的都能跑。
+RUN sed -i 's/\r$//' ./entrypoint.sh && chmod +x ./entrypoint.sh
 
 EXPOSE 8082
 

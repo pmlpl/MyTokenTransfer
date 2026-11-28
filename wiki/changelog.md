@@ -16,6 +16,32 @@
 
 ---
 
+## [未发布] — 2026-11-26
+
+**新增**
+
+- `feat(gateway): GET /v1/images/download` — 代取上游图片并以 `Content-Disposition: attachment` 返回。生图 CDN（商汤 `*.sensecoreapi-oss.cn`）不返回 CORS 头，浏览器里 `fetch` 拿不到字节、`<a download>` 对跨域链接又被忽略，用户只能右键另存。新增 `relay/image_fetch.py` 做 SSRF 防护：仅 https、解析目标域名后拒绝私网/回环/链路本地/保留 IP、不跟随重定向、`Content-Type` 必须 `image/*`、单张上限 40MB。
+- `feat(frontend): Playground 生图参数面板与下载` — 选中生图模型时出现参数行：尺寸（`tag` 选择器，可手填）、张数（商汤 U 系列只支持 1，故隐藏）、商汤专用的格式/水印/润色/自修正；并可在「images/generations」与「chat 自动分发」两个端点间切换，前者验端点、后者验分发。结果渲染成 `<img>`，每张带「下载」按钮（data URL 直接解 blob，https 走上面的代理端点）。模型是否为生图由 `/v1/models` 的 `type` 字段决定，前端不再抄第二份特征词表。
+- `feat(gateway): /v1/models 返回 type 字段` — 取值 `chat` / `image`，与生图自动分发共用 `relay/capabilities.py` 的判定。OpenAI 客户端会忽略未知字段，向后兼容。
+
+**修复**
+
+- `fix(relay): 商汤日日新 U 系列生图模型被当对话模型转发（400）` — `sensenova-u1.6-lite` 这类模型名不含 `image`/`img` 等特征词，`/v1/chat/completions` 的生图自动分发函数 `_is_image_channel` 判为 False，请求被当普通对话发给上游，回 400。扩充特征词表，补 `sensenova-u`、`seedream`、`seededit`、`cogview`、`kolors`、`hidream`、`imagen`、`nano-banana`、`stable-diffusion`、`sdxl`，同时保住 `sensenova-6.8-flash` 这类文本模型不被误伤（有回归用例）。
+- `fix(relay): chat 入口分发生图时默认要 url 而不是 base64` — 商汤 `response_format` 默认 `b64_json`，一张 2K PNG 的 base64 有几 MB，塞进 chat 响应的 markdown 里会被客户端/反代拖死。`_build_image_payload` 新增 `prefer_url` 参数，仅在 `wrap_as_chat=True` 且客户端未显式指定 `response_format` 时补 `url`；显式传 `b64_json` 仍尊重原文，直连 `/v1/images/generations` 不改写。
+- `fix(build): 重建后端镜像后容器起不来（entrypoint.sh 被检出成 CRLF）` — `backend/entrypoint.sh` 在 Windows 工作区是 CRLF，shebang 变成 `#!/bin/sh\r`，内核找不到解释器，容器只输出 `exec ./entrypoint.sh: no such file or directory` 并一直 unhealthy。改为 LF；新增根 `.gitattributes`（`*.sh` / `Dockerfile` 等强制 `eol=lf`）；Dockerfile 里再加一层 `sed -i 's/\r$//'`，保证源码树无论怎么来的都能构建。
+
+**变更**
+
+- `feat(frontend): Playground 能直接看到生图结果` — 之前生图渠道经 chat 入口分发时，`message.content` 是 `![image](url)`，Playground 用 `white-space: pre-wrap` 当纯文本渲染，页面上只剩一串字面量，等于验不出成没成。现在正则抽出 markdown 图片 URL，用 `<img>` 真渲染（含 `data:` 与 `https:` 两种），正文剥掉 markdown 后仅在非空时显示；右上角指标在生图场景显示「N 张 · 延迟」而不是恒为 `0 + 0 tokens`；底部补「生图渠道 · 经 chat 入口自动分发」与「复制图片链接」。
+- `refactor(relay): 生图特征词收敛为单一事实源` — 原先 `api/relay.py` 与 `services/health_check.py` 各持一份完全相同的 `_IMAGE_MODEL_HINTS`，改一处漏两处。抽出 `app/relay/capabilities.py:IMAGE_MODEL_HINTS` + `is_image_model_name()`，两处改为 import；`health_check._is_image_model_name` 保留为别名以兼容既有测试与调用点。
+
+**文档**
+
+- `gateway-api.md` 生图章节补特征词表实际位置、"启发式判定会漏"的说明、商汤 `sensenova-u1.6-lite` 的完整 curl 示例，以及四条上游约束（`n` 只能为 1、`response_format` 默认 `b64_json`、120s 超时、生图不计成本）；新增 `GET /v1/images/download` 一节与 `/v1/models` 的 `type` 字段说明；`architecture.md` 转发链路第 6 步同步；`api-reference.md` 端点表与计数（`relay.py` 4→5，合计 44→45）同步。
+- `fix(frontend): index.html 被缓存导致刷新后仍是旧前端` — nginx 对 `.js` 是 `7d immutable`，HTML 没设缓存头，浏览器会把引用旧 hash 的 `index.html` 留着，代码改了刷新看不到变化（本次 Playground 改动就踩了一次）。加 `location = /index.html` 返回 `Cache-Control: no-cache, must-revalidate`。
+
+---
+
 ## [未发布] — 2026-11-23
 
 **变更**

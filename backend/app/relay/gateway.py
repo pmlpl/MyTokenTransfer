@@ -1165,14 +1165,20 @@ async def route_embeddings(channel: Channel, body: dict, db: AsyncSession) -> JS
     )
 
 
-def _build_image_payload(body: dict, native_model: str) -> dict:
+def _build_image_payload(body: dict, native_model: str, prefer_url: bool = False) -> dict:
     """构造 images/generations 请求体。
 
     agent 经 chat/completions 发来的 body 只有 messages 没有 prompt，
     这里提取最后一条 user 消息的文本作为 prompt，并剔除 chat 专用字段。
+
+    prefer_url：经 chat 入口分发的场景（wrap_as_chat）下，未显式指定
+    response_format 时默认要 url。生图响应默认可能是 b64_json，一张 2K PNG
+    的 base64 有几 MB，塞进 chat JSON 的 markdown 里会被客户端/代理拖死。
     """
     payload = dict(body)
     payload["model"] = native_model
+    if prefer_url and not payload.get("response_format"):
+        payload["response_format"] = "url"
     if not payload.get("prompt"):
         prompt = ""
         for m in payload.get("messages") or []:
@@ -1269,7 +1275,7 @@ async def route_image_generations(
             continue
 
         try:
-            payload = _build_image_payload(body, native)
+            payload = _build_image_payload(body, native, prefer_url=wrap_as_chat)
         except ValueError as e:
             last_error = str(e)
             continue

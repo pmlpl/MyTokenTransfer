@@ -93,10 +93,17 @@ Auth     : Authorization: Bearer <GATEWAY_TOKEN>
 如果该通道的 `virtual_model` 或 `name` 含生图特征词，`/v1/chat/completions` **不会**报错，而是自动改走生图接口，并把图片 URL 包装成聊天响应返回：
 
 ```python
-_IMAGE_MODEL_HINTS = ("image", "img", "t2i", "dall-e", "sora", "flux", "midjourney")
+# app/relay/capabilities.py —— 唯一事实源，relay 与 health_check 共用
+IMAGE_MODEL_HINTS = (
+    "image", "img", "t2i", "dall-e", "sora", "flux", "midjourney",   # 通用
+    "sensenova-u", "seedream", "seededit", "cogview", "kolors",     # 各家自研
+    "hidream", "imagen", "nano-banana", "stable-diffusion", "sdxl",
+)
 ```
 
 设计意图：很多 agent 客户端只会调 `/chat/completions`，遇到生图模型却不知道要换端点。网关替它们识别并分发，**客户端无需改任何配置**。
+
+⚠️ 判定是**子串启发式**，不是权限表。如果虚拟模型名不含任何特征词（如把通道命名成 `sensenova-u1.6-lite` 但特征词表里没有 `sensenova-u`），`/chat/completions` 会把它当普通对话模型转发，上游会回 400。两个解法：往特征词表补该家族，或**直接调 `/v1/images/generations`**（该端点不做判定）。
 
 对应地，健康探测也会识别生图模型名并改走「列模型接口」验证密钥（生图模型对 chat 请求会回 400）。
 
@@ -134,6 +141,55 @@ curl http://127.0.0.1:8085/v1/images/generations \
 
 与 chat 端点的区别：**不做生图特征词判断**，直接按生图路径转发（因为调用方已经明确知道这是生图端点）。
 
+上游只需要 `base_url` 是 OpenAI 兼容基址（含版本段），网关拼 `/images/generations`。以商汤日日新为例（`base_url = https://token.sensenova.cn/v1`）：
+
+```bash
+curl http://127.0.0.1:8085/v1/images/generations \
+  -H "Authorization: Bearer $GATEWAY_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"sensenova-u1.6-lite","prompt":"一位气质温婉的年轻女孩","size":"2048x2048","response_format":"url"}'
+# → 网关转发到 https://token.sensenova.cn/v1/images/generations
+```
+
+上游约束（网关不代改，客户端需自己守）：
+
+| 项 | 说明 |
+|---|---|
+| `n` | 商汤 U 系列**只支持 1**；网关仅在缺省时补 `1`，传大于 1 由上游回 400 |
+| `response_format` | 商汤默认 `b64_json`；要 URL 必须显式传 `url`（有效期 24h，不落库）。**经 chat 入口分发时网关会自动补 `url`**，直连本端点则不改写 |
+| 超时 | 网关硬编码 120s；4K + `self_correction=true` 接近上限，超时会切下一把 key 而非重试成功 |
+| 计费 | 生图响应带 `usage`（`input_tokens`/`output_tokens`/`images_count`），但网关写 `CallLog` 时 `usage=None`，**额度与成本统计里生图记为 0**（已知缺口） |
+
+验证路径有两条，别只看一条：
+
+- **Playground 页**（管理台 → Playground）：选中生图模型后会出现参数面板（尺寸 / 张数 / 商汤专用的格式、水印、润色、自修正），并可在「images/generations」与「chat 自动分发」两个端点间切换 —— 前者验端点，后者验分发。结果直接渲染成图并可下载。
+- **curl 直连 `/v1/images/generations`**：验证的是**端点本身**，能带全参数。两条都通才算链路没问题。
+
+---
+
+## 6.1 `GET /v1/images/download`
+
+把上游图片取回并以附件形式返回。**不是给普通客户端用的**，只为解决"浏览器下载不了"。
+
+```bash
+curl -OJ "http://127.0.0.1:8085/v1/images/download?url=<urlencoded 图片地址>" \
+  -H "Authorization: Bearer $GATEWAY_TOKEN"
+# → Content-Type: image/png
+# → Content-Disposition: attachment; filename="xxx.png"
+```
+
+存在理由：生图 CDN（如商汤的 `*.sensecoreapi-oss.cn`）**不返回 CORS 头**，浏览器里 `fetch` 拿不到字节，`<a download>` 对跨域链接又会被忽略 —— 只能右键另存。要给出真正的下载按钮，必须由后端代取一次。
+
+安全边界（`app/relay/image_fetch.py`）：
+
+| 约束 | 说明 |
+|---|---|
+| 仅 `https` | 拒绝 http 与 `file:` / `ftp:` 等 scheme |
+| 解析目标域名 | 任一 IP 落在私网 / 回环 / 链路本地 / 保留段 → 400 |
+| 不跟随重定向 | 重定向目标没经过 IP 校验，直接 502 |
+| `Content-Type` 必须是 `image/*` | 否则 415 |
+| 单张上限 40MB | 否则 413 |
+
 ---
 
 ## 7. `GET /v1/models`
@@ -142,7 +198,7 @@ curl http://127.0.0.1:8085/v1/images/generations \
 curl http://127.0.0.1:8085/v1/models -H "Authorization: Bearer $GATEWAY_TOKEN"
 ```
 
-响应结构（OpenAI 兼容）：
+响应结构（OpenAI 兼容 + 一个网关自有字段）：
 
 ```json
 {
@@ -152,6 +208,7 @@ curl http://127.0.0.1:8085/v1/models -H "Authorization: Bearer $GATEWAY_TOKEN"
       "id": "<虚拟模型名>",
       "object": "model",
       "owned_by": "mytokentransfer",
+      "type": "image",
       "context_length": 1000000
     }
   ]
@@ -160,6 +217,7 @@ curl http://127.0.0.1:8085/v1/models -H "Authorization: Bearer $GATEWAY_TOKEN"
 
 - 数据来源：`channels` 表中 `is_active=true` 的记录，按 `id` 升序。
 - `context_length` 从 `model_pricings` 表按模型名取；定价表里没有该模型时为 `0`。
+- `type` 是网关加的非标准字段（OpenAI 客户端会忽略未知字段），取值 `chat` / `image`，与生图自动分发用的是同一套判定（`relay/capabilities.py`）。前端靠它决定是否显示生图参数面板，**不再抄第二份特征词表**。
 
 ---
 

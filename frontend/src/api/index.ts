@@ -240,6 +240,20 @@ export const api = {
         headers: { Authorization: `Bearer ${token}` },
         timeout: 120000,
       }).then((r) => r.data),
+    images: (body: Record<string, unknown>, token: string) =>
+      client.post('/v1/images/generations', body, {
+        headers: { Authorization: `Bearer ${token}` },
+        // 生图跟着网关的 120s 超时走，前端略微放宽避免先于后端断开
+        timeout: 180000,
+      }).then((r) => r.data),
+    // 生图 CDN 不开 CORS，浏览器拿不到字节，必须由后端代取（见 /v1/images/download）
+    downloadImage: (url: string, token: string) =>
+      client.get('/v1/images/download', {
+        params: { url },
+        headers: { Authorization: `Bearer ${token}` },
+        responseType: 'blob',
+        timeout: 120000,
+      }).then((r) => r.data as Blob),
     models: (token: string) =>
       client.get('/v1/models', { headers: { Authorization: `Bearer ${token}` } }).then((r) => r.data),
   },

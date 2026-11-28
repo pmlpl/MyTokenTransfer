@@ -1,0 +1,9 @@
+# Windows 检出默认 CRLF，而容器内的 shell 脚本 / Dockerfile 必须是 LF：
+# `#!/bin/sh\r` 会让内核找不到解释器，报 "exec ./entrypoint.sh: no such file or directory"。
+# 这里按后缀强制 LF，避免重新 clone 后又踩同一个坑。
+*.sh            text eol=lf
+Dockerfile      text eol=lf
+*.dockerfile    text eol=lf
+*.py            text eol=lf
+*.yml           text eol=lf
+*.yaml          text eol=lf

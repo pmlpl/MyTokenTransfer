@@ -65,6 +65,18 @@ def test_image_model_name_detection():
     assert _is_image_model_name("dall-e-3")
     assert _is_image_model_name("flux-pro")
     assert _is_image_model_name("sora-2")
+    # 商汤日日新 U 系列：模型名不含 image/img，靠 sensenova-u 特征词命中
+    assert _is_image_model_name("sensenova-u1.6-lite")
+    assert _is_image_model_name("sensenova-u1.5-lite")
+    # 其他自研家族
+    assert _is_image_model_name("doubao-seedream-4-0")
+    assert _is_image_model_name("cogview-4")
+    assert _is_image_model_name("nano-banana-pro")
     assert not _is_image_model_name("gpt-4o")
     assert not _is_image_model_name("deepseek-v4-flash")
     assert not _is_image_model_name("claude-sonnet-4")
+    # 文本模型不能被误伤
+    assert not _is_image_model_name("sensenova-6.8-flash")
+    assert not _is_image_model_name("glm-5.3")
+    assert not _is_image_model_name("")
+    assert not _is_image_model_name(None)

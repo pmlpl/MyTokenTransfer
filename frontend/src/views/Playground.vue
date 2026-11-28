@@ -50,7 +50,7 @@
     </DataCard>
 
     <DataCard title="调试">
-      <n-form inline label-placement="left" :show-feedback="false">
+      <n-form inline label-placement="left" :show-feedback="false" class="param-row">
         <n-form-item label="模型">
           <n-select
             v-model:value="selModel"
@@ -59,15 +59,55 @@
             style="width: 220px"
           />
         </n-form-item>
-        <n-form-item label="温度" style="margin-left: 16px">
+        <n-form-item v-if="!isImage" label="温度">
           <n-input-number v-model:value="temperature" :min="0" :max="2" :step="0.1" />
         </n-form-item>
+        <n-form-item v-else label="端点">
+          <n-radio-group v-model:value="imageVia" size="small">
+            <n-radio-button value="images">images/generations</n-radio-button>
+            <n-radio-button value="chat">chat 自动分发</n-radio-button>
+          </n-radio-group>
+        </n-form-item>
+      </n-form>
+      <n-form
+        v-if="isImage && imageVia === 'images'"
+        inline
+        label-placement="left"
+        :show-feedback="false"
+        class="param-row"
+      >
+        <n-form-item label="尺寸">
+          <n-select
+            v-model:value="imgSize"
+            :options="sizeOptions"
+            tag
+            filterable
+            style="width: 168px"
+          />
+        </n-form-item>
+        <n-form-item v-if="!isSensenova" label="张数">
+          <n-input-number v-model:value="imgN" :min="1" :max="4" style="width: 88px" />
+        </n-form-item>
+        <template v-if="isSensenova">
+          <n-form-item label="格式">
+            <n-select v-model:value="imgFormat" :options="formatOptions" style="width: 92px" />
+          </n-form-item>
+          <n-form-item label="水印">
+            <n-switch v-model:value="imgWatermark" size="small" />
+          </n-form-item>
+          <n-form-item label="润色">
+            <n-switch v-model:value="imgPromptExtend" size="small" />
+          </n-form-item>
+          <n-form-item label="自修正">
+            <n-switch v-model:value="imgSelfCorrection" size="small" />
+          </n-form-item>
+        </template>
       </n-form>
       <n-input
         v-model:value="inputMessage"
         type="textarea"
         :rows="3"
-        placeholder="输入消息"
+        :placeholder="isImage ? '图片描述（prompt）' : '输入消息'"
         style="margin-top: 12px"
       />
       <div style="margin-top: 12px">
@@ -77,14 +117,25 @@
       <div v-if="reply" class="reply">
         <div class="reply-head">
           <span>回复</span>
-          <span class="meta" v-if="usage">
+          <span class="meta" v-if="imgUrls.length">{{ imgUrls.length }} 张 · {{ latency }}ms</span>
+          <span class="meta" v-else-if="usage">
             {{ usage.prompt_tokens }} + {{ usage.completion_tokens }} tokens · {{ latency }}ms
           </span>
         </div>
-        <div class="reply-body">{{ reply }}</div>
+        <div v-if="imgUrls.length" class="reply-images">
+          <div v-for="u in imgUrls" :key="u" class="img-item">
+            <img :src="u" alt="生成的图片" />
+            <n-button size="tiny" :loading="downloading === u" @click="download(u)">下载</n-button>
+          </div>
+        </div>
+        <div v-if="textReply" class="reply-body">{{ textReply }}</div>
         <div class="meta" v-if="lastLog">
+          <span v-if="imgUrls.length">生图渠道 · 经 chat 入口自动分发 · </span>
           key #{{ lastLog.key_id }} · T{{ lastLog.tier_order }} 层 ·
           <a class="log-link" @click="$router.push('/logs')">调用日志</a>
+          <n-button v-if="imgUrls.length" size="tiny" quaternary @click="copy(imgUrls.join('\n'))">
+            复制图片链接
+          </n-button>
         </div>
       </div>
       <n-alert v-if="err" type="error" :show-icon="true" style="margin-top: 12px">
@@ -98,7 +149,8 @@
 import { computed, ref, onMounted } from 'vue'
 import {
   NButton, NInput, NInputNumber, NSelect, NForm, NFormItem,
-  NTag, NAlert, NIcon, useMessage, type SelectOption,
+  NTag, NAlert, NIcon, NRadioGroup, NRadioButton, NSwitch,
+  useMessage, type SelectOption,
 } from 'naive-ui'
 import { CopyOutline } from '@vicons/ionicons5'
 import { api, type CallLogItem } from '@/api'
@@ -112,8 +164,15 @@ const fixedUrl = 'http://100.83.19.7:8085/v1'
 
 // 当前网络入口：跟随浏览器访问来源（dev=vite 5175，prod=nginx 8085）
 const baseUrl = window.location.origin
+
+// type 由网关 /v1/models 下发（chat / image），前端不再抄一份生图特征词表
+interface ModelMeta {
+  id: string
+  type: 'chat' | 'image'
+}
+
 const gwToken = ref('')
-const models = ref<string[]>([])
+const models = ref<ModelMeta[]>([])
 const selModel = ref('')
 const temperature = ref(0.7)
 const inputMessage = ref('')
@@ -125,9 +184,57 @@ const lastLog = ref<CallLogItem | null>(null)
 const err = ref('')
 const message = useMessage()
 
+// 生图参数
+const imageVia = ref<'images' | 'chat'>('images')
+const imgSize = ref('1024x1024')
+const imgN = ref(1)
+const imgFormat = ref('png')
+const imgWatermark = ref(false)
+const imgPromptExtend = ref(true)
+const imgSelfCorrection = ref(true)
+const downloading = ref('')
+
+const sizeOptions = [
+  { label: 'auto（上游默认）', value: 'auto' },
+  { label: '512 × 512', value: '512x512' },
+  { label: '1024 × 1024', value: '1024x1024' },
+  { label: '2048 × 2048 2K', value: '2048x2048' },
+  { label: '2720 × 1536 16:9', value: '2720x1536' },
+  { label: '1536 × 2720 9:16', value: '1536x2720' },
+  { label: '4096 × 4096 4K', value: '4096x4096' },
+]
+const formatOptions = [
+  { label: 'png', value: 'png' },
+  { label: 'jpeg', value: 'jpeg' },
+  { label: 'webp', value: 'webp' },
+]
+
 const modelOptions = computed<SelectOption[]>(() =>
-  models.value.map((m) => ({ label: m, value: m })),
+  models.value.map((m) => ({ label: m.id, value: m.id })),
 )
+
+const selectedType = computed<'chat' | 'image'>(
+  () => models.value.find((m) => m.id === selModel.value)?.type ?? 'chat',
+)
+const isImage = computed(() => selectedType.value === 'image')
+// 商汤 U 系列独有的参数（watermark / prompt_extend / self_correction / output_format），
+// 且 n 只支持 1。别的生图模型收到这些字段可能直接 400，所以按厂商分组显示。
+const isSensenova = computed(() => selModel.value.toLowerCase().includes('sensenova-u'))
+
+// 生图渠道经 /chat/completions 分发时，网关返回的是 chat.completion，
+// 图片被塞在 message.content 的 markdown 里（![image](url)）。
+// 不解析的话这里只会显示一串字面量，看不出到底成没成。
+function extractImageUrls(text: string): string[] {
+  const re = /!\[[^\]]*\]\(([^)]+)\)/g
+  return [...text.matchAll(re)].map((m) => m[1])
+}
+
+function stripImageMarkdown(text: string): string {
+  return text.replace(/!\[[^\]]*\]\(([^)]+)\)/g, '').trim()
+}
+
+const imgUrls = computed<string[]>(() => (reply.value ? extractImageUrls(reply.value) : []))
+const textReply = computed<string>(() => (reply.value ? stripImageMarkdown(reply.value) : ''))
 
 function onModelSelect(val: string) {
   selModel.value = val
@@ -136,8 +243,11 @@ function onModelSelect(val: string) {
 async function loadModels() {
   try {
     const r = await api.gateway.models(gwToken.value)
-    models.value = (r?.data || []).map((x: { id: string }) => x.id)
-    if (models.value.length && !selModel.value) selModel.value = models.value[0]
+    models.value = (r?.data || []).map((x: { id: string; type?: string }) => ({
+      id: x.id,
+      type: x.type === 'image' ? 'image' : 'chat',
+    }))
+    if (models.value.length && !selModel.value) selModel.value = models.value[0].id
   } catch {
     // 拦截器已提示
   }
@@ -149,7 +259,7 @@ async function send() {
     return
   }
   if (!inputMessage.value.trim()) {
-    message.warning('请输入消息')
+    message.warning(isImage.value ? '请输入图片描述' : '请输入消息')
     return
   }
   sending.value = true
@@ -159,25 +269,78 @@ async function send() {
   lastLog.value = null
   const t0 = performance.now()
   try {
-    const r = await api.gateway.chat(
-      {
+    if (isImage.value && imageVia.value === 'images') {
+      const body: Record<string, unknown> = {
         model: selModel.value,
-        messages: [{ role: 'user', content: inputMessage.value }],
-        temperature: temperature.value,
-        stream: false,
-      },
-      gwToken.value,
-    )
-    latency.value = Math.round(performance.now() - t0)
-    reply.value = r?.choices?.[0]?.message?.content ?? JSON.stringify(r)
-    usage.value = r?.usage ?? null
+        prompt: inputMessage.value.trim(),
+        size: imgSize.value,
+        n: isSensenova.value ? 1 : imgN.value,
+        response_format: 'url',
+      }
+      if (isSensenova.value) {
+        body.output_format = imgFormat.value
+        body.watermark = imgWatermark.value
+        body.prompt_extend = imgPromptExtend.value
+        body.self_correction = imgSelfCorrection.value
+      }
+      const r = await api.gateway.images(body, gwToken.value)
+      latency.value = Math.round(performance.now() - t0)
+      // 统一折成 markdown，复用下面同一套解析/渲染/下载逻辑
+      const urls = (r?.data || [])
+        .map((x: { url?: string; b64_json?: string }) =>
+          x.url || (x.b64_json ? `data:image/png;base64,${x.b64_json}` : ''),
+        )
+        .filter(Boolean) as string[]
+      reply.value = urls.length
+        ? urls.map((u) => `![image](${u})`).join('\n')
+        : '(未返回图片)'
+    } else {
+      const r = await api.gateway.chat(
+        {
+          model: selModel.value,
+          messages: [{ role: 'user', content: inputMessage.value }],
+          temperature: temperature.value,
+          stream: false,
+        },
+        gwToken.value,
+      )
+      latency.value = Math.round(performance.now() - t0)
+      reply.value = r?.choices?.[0]?.message?.content ?? JSON.stringify(r)
+      usage.value = r?.usage ?? null
+    }
     const logs = await api.logs.list({ limit: 1 })
     lastLog.value = logs.items[0] ?? null
   } catch (e: unknown) {
-    const resp = (e as { response?: { data?: { error?: { message?: string } } } })?.response?.data
-    err.value = resp?.error?.message || '请求失败（详见后端日志）'
+    latency.value = Math.round(performance.now() - t0)
+    const resp = (e as { response?: { data?: { error?: { message?: string }; detail?: string } } })
+      ?.response?.data
+    err.value = resp?.error?.message || resp?.detail || '请求失败（详见后端日志）'
   } finally {
     sending.value = false
+  }
+}
+
+/** 真下载：data: 直接解 blob；上游 CDN 不开 CORS，走网关代取。 */
+async function download(url: string) {
+  downloading.value = url
+  try {
+    const blob = url.startsWith('data:')
+      ? await (await fetch(url)).blob()
+      : await api.gateway.downloadImage(url, gwToken.value)
+    const href = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = href
+    a.download = url.startsWith('data:')
+      ? `image-${Date.now()}.png`
+      : url.split('?')[0].split('/').pop() || `image-${Date.now()}.png`
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+    setTimeout(() => URL.revokeObjectURL(href), 1000)
+  } catch {
+    message.error('下载失败（可改用「复制图片链接」在新标签打开）')
+  } finally {
+    downloading.value = ''
   }
 }
 
@@ -275,6 +438,24 @@ onMounted(async () => {
   border-radius: 6px;
   line-height: 1.6;
   font-family: 'FiraCode', monospace;
+}
+.reply-images img {
+  display: block;
+  max-width: 100%;
+  border-radius: 8px;
+  margin-bottom: 8px;
+  border: 1px solid var(--app-border, #eee);
+}
+.param-row :deep(.n-form-item) {
+  margin-right: 16px;
+  margin-bottom: 0;
+}
+.img-item {
+  margin-bottom: 14px;
+}
+.img-item img {
+  max-height: 520px;
+  object-fit: contain;
 }
 .meta {
   color: var(--app-text-secondary, #64748b);

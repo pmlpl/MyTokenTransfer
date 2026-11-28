@@ -14,6 +14,7 @@ from app.core.security import decrypt_value
 from app.database import AsyncSessionLocal
 from app.models import ApiKey, KeyStatus, Provider
 from app.models.enums import ProbeKind
+from app.relay.capabilities import is_image_model_name
 from app.relay.errors import classify_error
 
 log = structlog.get_logger("health_check")
@@ -39,16 +40,10 @@ _RETRY_BACKOFF = 1.0  # 秒
 
 _VERSION_TAIL = re.compile(r"/v\d+$")
 
-# 生图模型名特征词：与 app.api.relay._IMAGE_MODEL_HINTS 保持一致。
+# 生图模型名特征词：与 app.api.relay._is_image_channel 共用同一份定义。
 # 生图模型不走 chat/completions 端点（上游回 400 invalid_request），
 # 探测时需识别并改用列模型接口或跳过。
-_IMAGE_MODEL_HINTS = ("image", "img", "t2i", "dall-e", "sora", "flux", "midjourney")
-
-
-def _is_image_model_name(model_name: str) -> bool:
-    """判断模型名是否为生图模型（不适用 chat/completions 探测）。"""
-    name = model_name.lower()
-    return any(h in name for h in _IMAGE_MODEL_HINTS)
+_is_image_model_name = is_image_model_name
 
 
 @dataclass

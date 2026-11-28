@@ -163,7 +163,8 @@
 | `POST` | `/v1/chat/completions` | 对话补全（支持 `stream`）；生图渠道自动分发 |
 | `POST` | `/v1/embeddings` | 向量嵌入 |
 | `POST` | `/v1/images/generations` | 生图 |
-| `GET` | `/v1/models` | 已启用通道对应的虚拟模型列表 + `context_length` |
+| `GET` | `/v1/images/download` | 代取图片并以附件返回（CDN 无 CORS，供 Playground 下载用） |
+| `GET` | `/v1/models` | 已启用通道对应的虚拟模型列表 + `context_length` + `type` |
 
 详细契约（请求体、流式、错误码）见 [gateway-api.md](gateway-api.md)。
 
@@ -183,10 +184,10 @@
 | `logs.py` | 1 |
 | `alerts.py` | 2 |
 | `settings.py` | 1 |
-| `relay.py` | 4 |
-| **小计** | **43** |
+| `relay.py` | 5 |
+| **小计** | **44** |
 | `main.py`（`/health`） | +1 |
-| **合计** | **44** |
+| **合计** | **45** |
 
 ---
 

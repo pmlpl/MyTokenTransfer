@@ -70,7 +70,7 @@
 | 3 | `core/deps.py: require_gateway` | `hmac.compare_digest` 校验 `Bearer <GATEWAY_TOKEN>`；失败 401 |
 | 4 | `api/relay.py: chat_completions` | 解析 JSON、取 `model`；`model` 即**虚拟模型名** |
 | 5 | 同上 | 查 `channels` 表：`virtual_model == model AND is_active`，找不到 404 |
-| 6 | 同上 | 判断是否生图渠道（模型名/渠道名含 `image/img/t2i/dall-e/sora/flux/midjourney`）→ 是则转 `route_image_generations(..., wrap_as_chat=True)` |
+| 6 | 同上 | 判断是否生图渠道（`relay/capabilities.py` 的特征词表，如 `image/img/t2i/dall-e/sora/flux/midjourney/sensenova-u/seedream`）→ 是则转 `route_image_generations(..., wrap_as_chat=True)` |
 | 7 | `relay/gateway.py` | 拉通道的 Tier 结构 + 模型映射，调 balancer 生成有序 `(tier, key)` 尝试序列 |
 | 8 | `relay/token_bucket.py` | 对 `(key, 原生模型)` 取令牌；取不到就换下一把 key（**不会硬失败**） |
 | 9 | `relay/gateway.py` | httpx 直连上游；请求体里的 `model` 换成**原生模型名**（经 `model_mappings` 映射） |
