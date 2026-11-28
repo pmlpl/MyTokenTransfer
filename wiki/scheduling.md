@@ -58,9 +58,10 @@ virtual_model = "deepseek-v4-flash"        ← 客户端填这个
        for k in final_resort_keys(tier, max_retries):
            attempts.append((tier, k))
 
-⑤ 冷却短路（在尝试循环之前）
-   if all(account_rate_limited_remaining(k) > 0):       ← 全部在冷却中
-       return 429 + Retry-After: 60                      ← 直接返回，不走 for 循环
+⑤ 排队等槽位（在尝试循环之前，2026-11-28 重构）
+   全部候选被账号冷却/模型池冷却/RPM 桶/TPM 窗口挡住时：
+   网关内轮询等最早恢复的槽位（预算 ≤ MTT_RELAY_QUEUE_WAIT_BUDGET，默认 25s）
+   拿到槽位 → 进 for 循环；预算耗尽 → 429 + Retry-After（剩余等待秒数）
 ```
 
 四层都空 → 直接返回 `503`：
@@ -78,7 +79,7 @@ virtual_model = "deepseek-v4-flash"        ← 客户端填这个
 
 所以在「别无选择」时，宁可赌一把。**这三层只在前面无人可试时才启用，正常路径零影响** —— 这是这套设计的核心取舍。
 
-> ⚠️ **⑤ 冷却短路**（2026-09-24 新增）：④ 构建出来后，如果所有候选 key 都在账号限流冷却中（`account_rate_limited_remaining > 0`），直接返回 429 + `Retry-After: 60`，**不走 for 循环**。此前 ④ 会对每把冷却中的 key 串行发 doomed 请求 → 429 又重置冷却 → 冷却永远过不去 → 死循环。实测 DeepSeek-Flash 持续限流时 final_resort 从未成功，短路后响应从 30-40s 慢 502 降到亚秒级 429。
+> ⚠️ **⑤ 演进史**：最早是「对每把冷却中的 key 串行发 doomed 请求」（429 又重置冷却 → 死循环）；2026-09-24 改成冷却短路直接 429；之后又改成「剩余冷却 ≤ 等待上限就原地等掉再发」。2026-11-28 起，这一段连同 TPM 预检、循环后冷却等待**统一收编为单一排队阶段**（`_wait_for_slot`）：全部候选被挡住时在网关内轮询等最早恢复的槽位（**流式与非流式一律生效，且必须发生在开流之前**——SSE 无法透明重试，立即 429 对流式调用等于必失败）。一个 deadline（`MTT_RELAY_QUEUE_WAIT_BUDGET`，默认 25 秒）钳住本请求的全部等待；预算耗尽立即 429 + `Retry-After`（整数秒，指向最早可用槽位）；排队容量另有 `MTT_RELAY_QUEUE_MAX` 上限防客户端堆积雪崩。
 
 ### 守卫豁免（`_cooldown_exemptions`）
 
@@ -185,9 +186,9 @@ else:
 | **2** | 全池 `exhausted` | 追加**最久未测**的 `exhausted` 密钥，赌额度窗口已滚动恢复 | `exhausted` 复测周期 **10 分钟** |
 | **3** | 所有 key 的 `(key, 模型)` 积分池同时冷却 | 追加冷却中的组合做最后尝试，不再 503 | 模型池冷却 **300 秒** |
 | **4** | 所有 tier 都在 TPM 冷却 | 无视冷却标记，取层内密钥试最后一轮 | tier TPM 冷却 **60 秒** |
-| **5** | ④ 构建后全部候选在账号冷却中 | **直接返回 429 + Retry-After: 60**，不走 for 循环（2026-09-24 新增） | `_FRESH_COOLDOWN_SEC = 0` |
+| **5** | ④ 构建后全部候选被冷却/预算挡住 | **网关内排队等槽位**（流式/非流式一律生效，开流之前完成），预算耗尽才 429 + Retry-After（2026-11-28 重构，见 §2 ⑤） | `MTT_RELAY_QUEUE_WAIT_BUDGET = 25` s，`MTT_RELAY_QUEUE_MAX = 32` |
 
-> ⚠️ **⑤ 冷却短路**取代了 ④ 的实际执行。此前 ④ 会对每把冷却中的 key 串行发 doomed 请求 → 429 又重置冷却 → 死循环。实测 DeepSeek-Flash 持续限流时 ④ 从未成功，短路后响应从 30-40s 慢 502 降到亚秒级 429。
+> ⚠️ **⑤ 演进史**：doomed 请求 → 冷却短路直接 429（2026-09-24）→ 原地等掉短冷却（多段等待，可叠加到 90s+）→ **统一排队阶段**（2026-11-28）。最后一个版本把 TPM 预检、全池冷却等待、循环后冷却等待收编进 `_wait_for_slot`，一个 deadline 钳住全部等待；超预算立即 429 且**必带** `Retry-After`，排队容量超限也立即 429。
 
 ### per-model rate_limited 快速恢复（2026-09-24 新增）
 
@@ -238,7 +239,7 @@ async def _revive_if_exhausted(key, db):
 - 放不下 → 返回还需等待的秒数（最老条目滚出窗口所需时间）
 - **单条请求比整个预算还大** → 窗口为空时放行一次（否则这条请求永远发不出去）
 
-gateway 侧：全部候选都不放行时，若最短等待 ≤ `TPM_MAX_WAIT`（默认 8 秒）就 `sleep` 后重试一轮，否则返回 **429 + 精确 `Retry-After`**。
+gateway 侧：全部候选都不放行时，进入**排队阶段**轮询等待（见 §2 ⑤）——等待预算由 `MTT_RELAY_QUEUE_WAIT_BUDGET`（默认 25 秒）统一钳制，预算耗尽返回 **429 + 精确 `Retry-After`**。（原 `TPM_MAX_WAIT` 的「≤8 秒才等、否则 429」已被排队阶段取代。）
 
 ### 自适应预算（AIMD）
 
@@ -281,8 +282,12 @@ gateway 侧：全部候选都不放行时，若最短等待 ≤ `TPM_MAX_WAIT`�
 | `MTT_TOKEN_BUCKET_TPM` | `150000` | TPM 预算种子（自适应起点，非硬上限；`0`=关闭 TPM）。实测上游真实边界约 15.6 万/分钟/key |
 | `MTT_TOKEN_BUCKET_TPM_MIN` | `50000` | 预算下限 |
 | `MTT_TOKEN_BUCKET_TPM_MAX` | `600000` | 预算上限 |
-| `MTT_TOKEN_BUCKET_TPM_MAX_WAIT` | `8` | 预算不足时最多等待秒数 |
+| `MTT_TOKEN_BUCKET_TPM_MAX_WAIT` | `8` | **已退役**：等待统一由排队阶段预算（`MTT_RELAY_QUEUE_WAIT_BUDGET`）钳制，此变量不再被网关读取 |
 | `MTT_TOKEN_BUCKET_MODEL_TPM` | 空 | 按原生模型名覆盖预算种子，格式 `glm-5.2:800000` |
+| `MTT_RELAY_QUEUE_WAIT_BUDGET` | `25` | **网关内排队等待预算（秒）**：本请求等待槽位的总上限（含亲和等待与重试轮），超预算立即 429 + Retry-After。不要配到 30 以上（下游 45s 量级单步超时） |
+| `MTT_RELAY_QUEUE_POLL_INTERVAL` | `0.5` | 排队轮询间隔（秒）：重扫候选可用性的节奏，建议 0.5~1 |
+| `MTT_RELAY_QUEUE_MAX` | `32` | 同时排队的请求数上限：超限立即 429 + Retry-After，防客户端堆积雪崩 |
+| `MTT_RELAY_SHORT_COOLDOWN_WAIT` | `25` | 亲和等待阈值（秒）：会话首选 key 短冷却不超过此值时等它而不是换 key（保前缀缓存） |
 
 RPM 种子取 5（原为 20）的理由：上游从不公开每模型的 RPM，各模型还不一样（实测
 glm-5.2 约 4–5 次/分、glm-5.3 约 6 次/分）。**20 是真实上限的 3–5 倍**——放行 20 次、
@@ -386,10 +391,13 @@ _DEGRADED_PROBE_GRACE_MINUTES
 | `MTT_TOKEN_BUCKET_BURST` | `10` | `token_bucket.py` | 突发容量上限（实际 = min(BURST, 学习到的 rpm)） |
 | `MTT_TOKEN_BUCKET_TPM` | `150000` | `token_bucket.py` | TPM 预算种子（0=关闭），实测上游约 15.6 万/分钟 |
 | `MTT_TOKEN_BUCKET_TPM_MIN` / `_MAX` | `50000` / `600000` | `token_bucket.py` | 自适应预算上下限 |
-| `MTT_TOKEN_BUCKET_TPM_MAX_WAIT` | `8` s | `token_bucket.py` | 预算不足时最多等待秒数 |
-| `_FRESH_COOLDOWN_SEC` | `0` | `gateway.py` | 冷却短路阈值（全在冷却→直接 429） |
+| `MTT_TOKEN_BUCKET_TPM_MAX_WAIT` | `8` s | `token_bucket.py` | **已退役**（网关不再读取；等待由排队预算统一钳制） |
 | `_BACKOFF_STEPS` | `(20,40,60)` | `balancer.py` | 账号连续限流退避阶梯，封顶 ≤ TPM 窗口(60s) |
-| `_INLINE_WAIT_CEILING` | `65` s | `gateway.py` | 网关内原地等待硬天花板 |
+| `_QUEUE_WAIT_BUDGET` | `25` s | `gateway.py` | 排队等待预算（env `MTT_RELAY_QUEUE_WAIT_BUDGET`），超预算 429 + Retry-After |
+| `_QUEUE_POLL_INTERVAL` | `0.5` s | `gateway.py` | 排队轮询间隔（env `MTT_RELAY_QUEUE_POLL_INTERVAL`） |
+| `_QUEUE_MAX_WAITERS` | `32` | `gateway.py` | 排队容量上限（env `MTT_RELAY_QUEUE_MAX`），超限立即 429 |
+| `_RETRY_AFTER_FALLBACK` | `20` s | `gateway.py` | 算不出剩余冷却时 Retry-After 的兜底值 |
+| `_SHORT_COOLDOWN_WAIT` | `25` s | `gateway.py` | 亲和等待阈值（首选 key 短冷却 ≤ 此值就等它，保前缀缓存） |
 
 ## 10. 回归测试
 
@@ -401,10 +409,12 @@ cd backend && python -m pytest tests/ -v
 
 | 文件 | 用例 | 覆盖 |
 | --- | :---: | --- |
-| `test_balancer.py` | 17 | Tier 调度、三种策略、状态机标记 |
+| `test_balancer.py` | 24 | Tier 调度、三种策略、状态机标记 |
 | `test_fallback_chain.py` | 12 | **四级兜底尝试序列**（核心回归防线） |
+| `test_slot_queue.py` | 23 | **网关内排队等槽位**：扫描归因、预算超时、队列上限、Retry-After、流式不开半截流 |
+| `test_upstream_limits.py` | 34 | 限流口径：冷却阶梯、TPM 种子/预算、缓存折算、Retry-After 指向最早恢复 key |
 | `test_alert_auto_resolve.py` | 10 | 告警自动 resolve |
-| `test_classify_error.py` | 7 | 错误分类（速率 vs 额度优先级） |
+| `test_classify_error.py` | 19 | 错误分类（速率 vs 额度优先级） |
 | `test_health_classify.py` | 6 | 探测结果分类 |
 
 > 测试跑在内存 SQLite 上，`conftest.py` 里有 autouse 夹具会**清空 balancer 的进程内冷却状态** —— 否则用例之间会互相污染。

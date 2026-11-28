@@ -391,6 +391,21 @@ def available_tokens(key_id: int, model_name: str) -> float:
     return _get_bucket(key_id, model_name).available()
 
 
+def rpm_wait(key_id: int, model_name: str) -> float:
+    """距下一个 RPM 令牌可用的秒数（0 = 现在就有）。只读，不消耗。
+
+    排队扫描用它估算「这把 key 还要多久能发」；真正的扣减仍由主循环的
+    acquire_rpm 完成——探测不能消耗探测对象，否则并发下会互相饿死。
+    """
+    bucket = _get_bucket(key_id, model_name)
+    bucket._refill()
+    if bucket.tokens >= 1.0:
+        return 0.0
+    if bucket.rate <= 0:
+        return 60.0
+    return (1.0 - bucket.tokens) / bucket.rate
+
+
 def rpm_snapshot() -> list[dict]:
     """导出全部 RPM 桶状态，供运维排查「某模型实际学到的上限是多少」。"""
     return [

@@ -23,7 +23,7 @@
 
 1. 它是个 **API Key 池 + OpenAI 兼容网关**：客户端只认「一个地址 + 一个令牌」。
 2. 数据流：客户端 → nginx → FastAPI `/v1/*` → `relay/gateway` 编排尝试序列 → `relay/balancer` 选 key → httpx 直连上游 → `relay/accounting` 落库计费。
-3. 最核心的设计是**五级兜底**（[scheduling.md](scheduling.md)）：正常 → 全池耗尽赌恢复 → 模型池级冷却 → 账号 TPM 级冷却 → 冷却短路返回 429。五级都试过才 503。
+3. 最核心的设计是**五级兜底**（[scheduling.md](scheduling.md)）：正常 → 全池耗尽赌恢复 → 模型池级冷却 → 账号 TPM 级冷却 → 全被挡住时**网关内排队等槽位**（预算 25s，超时 429 + Retry-After）。五级都试过才 503。
 4. 冷却与令牌桶状态在**单进程内存**里；Redis 已接线用于 `ModelMapping`/`ModelPricing` 热缓存（不可用时降级 DB）。多副本部署仍不共享调度状态。
 
 ---

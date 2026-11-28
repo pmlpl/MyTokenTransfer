@@ -247,8 +247,11 @@ python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().d
 | `MTT_TOKEN_BUCKET_TPM` | `150000` | TPM 预算种子（自适应起点；0=关闭）。实测上游约 15.6 万/分钟/key | 同上 |
 | `MTT_TOKEN_BUCKET_TPM_MIN` | `50000` | 预算下限 | 同上 |
 | `MTT_TOKEN_BUCKET_TPM_MAX` | `600000` | 预算上限 | 同上 |
-| `MTT_TOKEN_BUCKET_TPM_MAX_WAIT` | `8` | 预算不足时最多等待秒数 | 同上 |
+| `MTT_TOKEN_BUCKET_TPM_MAX_WAIT` | `8` | **已退役**（2026-11-28）：等待统一由排队预算钳制，网关不再读取 | 同上 |
 | `MTT_TOKEN_BUCKET_MODEL_TPM` | 空 | 按原生模型名覆盖预算种子，格式 `glm-5.2:800000` | 同上 |
+| `MTT_RELAY_QUEUE_WAIT_BUDGET` | `25` | **网关内排队等待预算（秒）**：上游全限流时本请求在网关内等槽位的总上限，超预算立即 429 + Retry-After。勿配到 30 以上（下游 45s 量级单步超时） | `relay/gateway.py` |
+| `MTT_RELAY_QUEUE_POLL_INTERVAL` | `0.5` | 排队轮询间隔（秒），建议 0.5~1 | 同上 |
+| `MTT_RELAY_QUEUE_MAX` | `32` | 同时排队的请求数上限，超限立即 429 + Retry-After | 同上 |
 
 > 这些变量 `docker-compose.yml` 的 `backend.environment` 已全部注入（`${...:-默认值}`，不填就用括号里的默认）。本地直跑 uvicorn 时也可写进 `backend/.env`——`token_bucket.py` 在 `os.environ` 缺失时会回退读该文件。
 

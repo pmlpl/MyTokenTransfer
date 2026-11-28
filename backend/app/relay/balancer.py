@@ -130,6 +130,14 @@ def model_quota_is_limited(key_id: int, virtual_model: str) -> bool:
     return until is not None and until > now_utc()
 
 
+def model_quota_limited_remaining(key_id: int, virtual_model: str) -> float:
+    """返回 (key, 模型) 模型池冷却剩余秒数（0 表示已过期或未限流）。"""
+    until = _model_quota_limited_until.get((key_id, virtual_model))
+    if until is None:
+        return 0.0
+    return max(0.0, (until - now_utc()).total_seconds())
+
+
 def now_utc() -> datetime:
     """当前 UTC 时间（naive，与 DB 时间口径一致）。"""
     return datetime.now(timezone.utc).replace(tzinfo=None)

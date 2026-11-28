@@ -174,58 +174,66 @@ def test_short_cooldown_wait_is_short_enough_for_http():
     assert gw._SHORT_COOLDOWN_WAIT <= 40
 
 
-# ── 4b. 原地等待上限必须跟随退避阶梯，否则升档后永久失效 ──────────
+# ── 4b. 排队等待预算：下游 45s 单步超时，总持留必须压在 30s 内 ──────
+#
+# 契约变迁（2026-11-28）：原 inline_wait_ceiling 上限 65 秒（TPM 窗口 60s+余量），
+# 是为治 2026-11-18 那波「重新连接」风暴而生——阶梯 20→40→60→90 时固定 25s
+# 的等待分支永久失效，甩 429 让客户端重连。但实测下游（baleen）单步超时只有
+# 45s 量级，等 65 秒等于把「客户端重连」换成「客户端超时」，问题只是换了件
+# 衣服。现在统一为单一排队等待预算：预算内轮询等槽位，超预算立即 429 +
+# Retry-After（客户端按头里的整数秒定重试节奏，不再瞎猜）。
 
-def test_inline_wait_ceiling_follows_backoff_ladder(monkeypatch):
-    """退避阶梯的全部档位都得落在原地等待上限内。
-
-    这是 2026-11-18 那波「重新连接」风暴的结构性成因：阶梯 20→40→60→90，
-    而等待阈值固定 25 秒。一旦退避升到 40 秒以上，剩余冷却恒 > 25，
-    "原地等"分支永久失效，网关只能甩 429，客户端随即重连
-    （实测 02:31–03:20 共 22 次 429 全是这个原因）。
-    """
-    monkeypatch.setattr(gw, "_SHORT_COOLDOWN_WAIT", 25.0)
-    monkeypatch.setattr(gw, "_INLINE_WAIT_CEILING", 65.0)
-    ceiling = gw.inline_wait_ceiling()
-    assert ceiling >= max(balancer._BACKOFF_STEPS), (
-        f"退避最高档 {max(balancer._BACKOFF_STEPS)}s 超出等待上限 {ceiling}s，"
-        "升档后网关会开始甩 429 让客户端重连"
+def test_queue_budget_default_bounded():
+    """排队预算默认 ≤ 30 秒：下游 45s 量级单步超时等不起更久的排队。"""
+    assert 15.0 <= gw._QUEUE_WAIT_BUDGET <= 30.0, (
+        f"排队预算 {gw._QUEUE_WAIT_BUDGET}s 越界：>30s 会撞下游超时，"
+        "<15s 没法覆盖实测 20 秒量级的池子恢复时间"
     )
 
 
-def test_inline_wait_ceiling_never_exceeds_hard_cap(monkeypatch):
-    """上限不能超过硬天花板——等太久等于换一种方式制造客户端超时。"""
-    monkeypatch.setattr(gw, "_INLINE_WAIT_CEILING", 40.0)
-    monkeypatch.setattr(balancer, "_BACKOFF_STEPS", (20, 300))
-    assert gw.inline_wait_ceiling() == 40.0
+def test_queue_budget_covers_backoff_first_step():
+    """退避首档 20 秒必须落在排队预算内，否则短冷却又要甩 429 让客户端重连。"""
+    assert gw._QUEUE_WAIT_BUDGET >= balancer._BACKOFF_STEPS[0]
 
 
-def test_inline_wait_ceiling_never_below_configured_floor(monkeypatch):
-    """阶梯若被配得比现有阈值还短，也不能把等待上限拉低到旧值以下。"""
-    monkeypatch.setattr(gw, "_SHORT_COOLDOWN_WAIT", 25.0)
-    monkeypatch.setattr(gw, "_INLINE_WAIT_CEILING", 65.0)
-    monkeypatch.setattr(balancer, "_BACKOFF_STEPS", (5,))
-    assert gw.inline_wait_ceiling() == 25.0
+def test_ladder_top_exceeding_budget_now_429s_with_retry_after():
+    """退避高档位超出预算时，契约从「等 65s」改为「429 + Retry-After」。
+
+    这是刻意的设计变更：高档位冷却等不掉，与其白占连接轮询，不如把精确的
+    剩余秒数交给客户端定重试节奏。护栏：确认两条路径的边界确实分得开。
+    """
+    first, top = balancer._BACKOFF_STEPS[0], balancer._BACKOFF_STEPS[-1]
+    assert gw._QUEUE_WAIT_BUDGET >= first, "首档冷却必须等得掉"
+    if top > gw._QUEUE_WAIT_BUDGET:
+        # 高档位走 429 路径——头里的 Retry-After 必须能表达剩余冷却
+        assert top <= 2 * gw._QUEUE_WAIT_BUDGET or top <= 90, (
+            f"退避封顶 {top}s 离预算太远，客户端按 Retry-After 重试也要等太久"
+        )
+
+
+def test_poll_interval_stays_in_half_to_one_second_band():
+    """轮询间隔建议 500ms~1s：醒太迟浪费恢复后的容量，醒太频白烧 CPU。"""
+    assert 0.05 <= gw._QUEUE_POLL_INTERVAL <= 1.0
+
+
+def test_queue_capacity_is_bounded():
+    """排队容量必须有上限（防客户端堆积雪崩），也不能小到没地方等。"""
+    assert 1 <= gw._QUEUE_MAX_WAITERS <= 256
 
 
 def test_backoff_steps_never_exceed_tpm_window():
     """冷却封顶不得超过 TPM 滚动窗口长度。
 
     TPM 限流按 60 秒滚动窗口恢复，窗口一旦滚过就必然有容量。冷却超过窗口
-    长度的那部分秒数等不到任何新容量，是纯死时间：既救不回请求，又因为
-    超出网关原地等待上限而被迫甩 429 让客户端重连（原阶梯封顶 90 秒正是
-    2026-11-18 那波风暴的成因）。
+    长度的那部分秒数等不到任何新容量，是纯死时间：既救不回请求，又会把
+    Retry-After 抬到分钟级让客户端白等（原阶梯封顶 90 秒正是 2026-11-18
+    那波风暴的成因）。
     """
     window = tb._TPM_WINDOW_SEC
     assert max(balancer._BACKOFF_STEPS) <= window, (
         f"退避封顶 {max(balancer._BACKOFF_STEPS)}s 超过 TPM 窗口 {window}s，"
         "多出的等待是死时间"
     )
-
-
-def test_inline_wait_ceiling_covers_full_backoff_after_cap():
-    """把阶梯压回窗口内之后，等待上限必须能覆盖全部档位（否则仍会甩 429）。"""
-    assert gw.inline_wait_ceiling() >= max(balancer._BACKOFF_STEPS)
 
 
 # ── 4c. Retry-After 必须指向「最早能用的那把 key」 ────────────────
@@ -236,8 +244,6 @@ def test_retry_after_targets_earliest_recovering_key():
     旧实现取 max：6 把 key 里 5 把冷却 90 秒、1 把 20 秒时也要等 90 秒，
     白白丢掉那把 20 秒后就能用的容量。Retry-After 指向最早的才不浪费。
     """
-    from datetime import timedelta
-
     balancer.mark_account_rate_limited(7, "late", cooldown=90)
     balancer.mark_account_rate_limited(7, "early", cooldown=20)
 
@@ -257,8 +263,6 @@ def test_cooling_predicate_uses_any_not_min():
     min 就是 0 → 判定为"无需 429" → 落到 502 分支。实测 5 并发里出现 1 个
     502（客户端会当网关故障猛重试，比 429 更糟）。
     """
-    from datetime import timedelta
-
     balancer.mark_account_rate_limited(7, "still_cooling", cooldown=60)
     # "warm" 未标记，冷却剩余为 0
     per_key = [

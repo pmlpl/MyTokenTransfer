@@ -3,6 +3,9 @@
 把请求拆成有序的 (tier, key) 尝试序列（balancer 负责），逐个发上游，
 命中可恢复错误就标状态并换下一个、整池失败沿 Tier 链兜底，
 成功/失败都让 accounting 写 CallLog。流式响应中途出错不再切换。
+
+上游全限流时请求在网关内排队等槽位（_wait_for_slot，流式与非流式一律
+生效，且必须发生在开流之前），等待预算耗尽才返回 429 + Retry-After。
 """
 from __future__ import annotations
 
@@ -30,6 +33,7 @@ from app.relay.balancer import (
     mark_key_model_status,
     mark_model_quota_limited,
     model_quota_is_limited,
+    model_quota_limited_remaining,
     ordered_keys,
     reset_account_backoff,
     resolve_native,
@@ -42,12 +46,14 @@ from app.relay.errors import (
     is_rpm_limited,
 )
 from app.relay.token_bucket import (
+    _env_float,
+    _env_int,
     acquire_rpm,
     ceil_div_seconds,
-    max_wait_seconds,
     release_rpm,
     rpm_on_rate_limit,
     rpm_on_success,
+    rpm_wait,
     tpm_on_rate_limit,
     tpm_release,
     tpm_reserve,
@@ -168,44 +174,73 @@ def _trip_domain_breaker(url: str) -> None:
     log.warning("network_breaker_tripped", host=host,
                 cooldown_s=_NETWORK_BREAKER_SEC)
 
-# 账号限流冷却短路阈值（秒）：所有候选 key 冷却剩余 >此值时直接返回 429，
-# 跳过 final_resort。设 0 = 只要全在冷却中就短路——final_resort 对 DeepSeek
-# 等持续限流的模型从未成功，只徒增 doomed 请求并重置冷却计时器导致死循环。
-# 冷却过期后 key 自然回到 attempts，不需要 final_resort 赌窗口。
-_FRESH_COOLDOWN_SEC = 0
-
-# 全池冷却时，剩余冷却不超过此值就在网关内部等掉再发，而不是返回 429。
-# 实测上游 429 后 20–32 秒恢复，退避首档 20 秒正好落在这个范围内：
-# 原地等 20 秒大概率成功，而返回 429 会让客户端先做自己的退避 + 重连，
-# 用户看到的就是 ZCode 的"重新连接中 5/10"。
+# 亲和等待阈值（秒）：会话首选 key（attempts[0]）短暂冷却不超过此值时，
+# 在网关内等它而不是换 key——大 prompt 会话换 key 要重算整段前缀，实测
+# 66k prompt 命中 65.8k（实际只占 232 token），换 key 等于把 232 token 的
+# 请求变成 66k 冷请求，反过来加剧上游限流。
 _SHORT_COOLDOWN_WAIT = float(os.environ.get("MTT_RELAY_SHORT_COOLDOWN_WAIT") or 25.0)
 
-# 等待上限的硬天花板（秒）：等待塞在请求里，不能长到让客户端或 nginx 拆连接。
+# ── 网关内排队等槽位（2026-11-28）────────────────────────────────────
+# 上游账号全部限流时不再立即向客户端甩 429，而是在网关内轮询等一个可用
+# 槽位（拿到再转发，流式与非流式一律生效）。动机（实测证据）：池子是
+# 「短时抽干、约 20 秒量级自动恢复」——下游同一分钟内一次 2.6s 拿到 429、
+# 紧接着一次完全成功；而 429 对流式调用等于必失败（SSE 开流失败/中途失败
+# 都不能透明重试）。
 #
-# 取 65 = TPM 滚动窗口(60s) + 余量。理由与证据：
-# - TPM 限流按 60 秒窗口恢复，等满一个窗口必然有新容量，再久没有意义；
-# - 实测真实成功请求的延迟本就有 58–93 秒（call_logs.latency_ms 63190/93587），
-#   客户端已有这个量级的容忍度，65 秒的等待不比一次正常慢请求更长；
-# - nginx proxy_read_timeout=900s，不会提前断。
-# 原值 40 是凭空取的，比退避封顶(60s)还短，导致高档位冷却仍会被迫甩 429。
-_INLINE_WAIT_CEILING = float(os.environ.get("MTT_RELAY_INLINE_WAIT_CEILING") or 65.0)
+# 旧的多段原地等待（TPM 预检 ≤ 8s、全池冷却 ≤ inline_wait_ceiling 65s、
+# 循环后冷却 ≤ 25s）各自为政、可以叠加到 90s+，且互相不知道对方等了多久。
+# 改为**单一排队阶段**：一个 deadline（排队等待预算）钳制本请求的全部等待
+# （含亲和等待与重试轮），超预算立即 429 + Retry-After。原 inline_wait_ceiling
+# 的 65 秒上限随之退役——下游有 45s 量级单步超时，等 65 秒等于把「客户端
+# 重连」换成「客户端超时」，问题只是换了件衣服。
+
+# 排队等待预算（秒）：本请求在网关内等待槽位的总上限。排队+上游响应的
+# 总持留要压在 30s 内（下游 45s 单步超时），默认 25 = 留给上游响应余量。
+# 不要配到 30 以上。
+_QUEUE_WAIT_BUDGET = _env_float("MTT_RELAY_QUEUE_WAIT_BUDGET", 25.0)
+
+# 轮询间隔（秒）：拿不到槽位时每隔这么久重扫一遍候选 key 的可用性。
+# 冷却剩余/令牌桶/滚动窗口都在被并发请求改写，醒太迟浪费恢复后的容量，
+# 醒太频白烧 CPU。已知可用点更近时就直接睡到那个点（见 _wait_for_slot）。
+_QUEUE_POLL_INTERVAL = _env_float("MTT_RELAY_QUEUE_POLL_INTERVAL", 0.5)
+
+# 同时排队的请求数上限：超限立即 429 + Retry-After，防止客户端堆积雪崩
+# ——等待也占着连接，无上限的排队把瞬时洪峰变成持久的连接堆积。
+_QUEUE_MAX_WAITERS = _env_int("MTT_RELAY_QUEUE_MAX", 32)
+
+# 算不出剩余冷却时 Retry-After 的兜底秒数。实测池子恢复量级约 20 秒，
+# 比瞎猜 1 秒或 60 秒都更贴近真实。
+_RETRY_AFTER_FALLBACK = 20
+
+# 排队超时 429 的文案按「最早可用槽位被什么挡住」选择，与既有 429 文案
+# 对齐（下游按 message/type 解析，文案稳定便于日志检索）。
+_SLOT_REASON_MESSAGES = {
+    "account": "上游账号均已限流",
+    "quota": "模型额度暂时用尽",
+    "rpm": "上游请求条数已达上限",
+    "tpm": "本分钟 token 预算不足",
+}
+
+_queue_waiters = 0  # 正在排队等待的请求数（单进程事件循环，检查+自增之间无 await，无竞态）
 
 
-def inline_wait_ceiling() -> float:
-    """网关内原地等待的上限（秒）——跟随当前退避档位自适应。
+def _rate_limited_response(message: str, retry_after: float | None = None) -> JSONResponse:
+    """构造 429 响应：Retry-After 头必带（整数秒）。
 
-    固定 25 秒的问题：退避阶梯是 20→40→60→90，一旦升到 40 秒以上，
-    剩余冷却恒 > 25 秒，这个"原地等"分支就**永久失效**，网关只能甩 429，
-    客户端随即重连。实测 02:31–03:20 那波风暴里 22 次 429 全是这个原因
-    （退避已升到 90 秒，阈值还停在 25）。
-
-    改为跟随阶梯：取当前阶梯的最大档，但不超过 _INLINE_WAIT_CEILING。
-    这样升到高档位后网关仍会等掉整段冷却，而不是把 429 丢给客户端。
+    能算出剩余等待就按剩余给（向上取整），算不出填 _RETRY_AFTER_FALLBACK。
+    守协议的客户端靠这个头定退避节奏，不用瞎猜。响应体保持
+    {error:{message,type}} 结构——下游按 message/type 解析，不改字段。
     """
-    from app.relay.balancer import _BACKOFF_STEPS
-
-    ladder_top = max(_BACKOFF_STEPS) if _BACKOFF_STEPS else _SHORT_COOLDOWN_WAIT
-    return min(_INLINE_WAIT_CEILING, max(_SHORT_COOLDOWN_WAIT, float(ladder_top)))
+    secs = (
+        ceil_div_seconds(retry_after)
+        if retry_after is not None and retry_after > 0
+        else _RETRY_AFTER_FALLBACK
+    )
+    return JSONResponse(
+        status_code=429,
+        headers={"Retry-After": str(secs)},
+        content={"error": {"message": message, "type": "rate_limited"}},
+    )
 
 
 def billable_tokens(usage: dict | None) -> int:
@@ -468,8 +503,147 @@ def _refund_budget(key: ApiKey, native: str, reserved: int) -> None:
         tpm_release(key.provider_id, key.account_label, native, reserved)
 
 
+def _scan_slot_waits(
+    attempts: list[tuple[ChannelTier, ApiKey]],
+    natives: list[str],
+    virtual: str,
+    *,
+    allow_quota_limited: bool,
+    prompt_est: int,
+    output_est: int,
+) -> tuple[list[float], list[str]]:
+    """逐 key 估算「距离能发出去还要多少秒」（0 = 现在就能发），与 attempts 对齐。
+
+    每把 key 的等待取其全部阻塞项的**最大值**：账号冷却、模型池冷却、RPM
+    令牌、TPM 滚动窗口四个计时器并行流逝，key 变可用的时间点由最长的那项
+    决定。返回 (waits, reasons)；reasons 记录每把 key 的主要阻塞原因（等待里
+    最长那项的来源），用于挑选 429 文案。
+
+    只读不消耗：RPM 用 rpm_wait 探测、TPM 用 tpm_wait 探测，都不动账本。
+    真正的扣减仍发生在主循环（acquire_rpm / tpm_reserve）——并发下谁先
+    reserve 到谁先走，scan 与循环之间差出的那一拍由循环守卫兜住。
+
+    账号冷却无论守卫是否豁免都计入等待：豁免场景（final_resort 兜底）明知
+    还在冷却就发，只会吃 429 并刷新冷却计时器，把退避阶梯越推越高。模型池
+    冷却则与主循环守卫同口径——豁免时不阻塞，保留兜底赌窗口滚动的机会。
+    """
+    waits: list[float] = []
+    reasons: list[str] = []
+    for (_tier, key), native in zip(attempts, natives):
+        w, reason = 0.0, ""
+        acct = account_rate_limited_remaining(key.provider_id, key.account_label)
+        if acct > w:
+            w, reason = acct, "account"
+        if model_quota_is_limited(key.id, virtual) and not allow_quota_limited:
+            quota = model_quota_limited_remaining(key.id, virtual)
+            if quota > w:
+                w, reason = quota, "quota"
+        rpm = rpm_wait(key.id, native)
+        if rpm > w:
+            w, reason = rpm, "rpm"
+        tpm = tpm_wait(
+            key.provider_id, key.account_label, native,
+            _reserve_estimate(native, prompt_est, output_est),
+        )
+        if tpm > w:
+            w, reason = tpm, "tpm"
+        waits.append(w)
+        reasons.append(reason)
+    return waits, reasons
+
+
+async def _wait_for_slot(
+    channel: Channel,
+    attempts: list[tuple[ChannelTier, ApiKey]],
+    natives: list[str],
+    virtual: str,
+    *,
+    allow_quota_limited: bool,
+    prompt_est: int,
+    output_est: int,
+    deadline: float,
+    stream: bool,
+) -> JSONResponse | None:
+    """账号获取阶段的排队：拿不到槽位就在网关内轮询等待。
+
+    流式与非流式一律生效，且必须在向上游发起请求（尤其是开流）**之前**
+    完成——SSE 开流失败/中途失败都不能透明重试，等待的代价必须花在开流
+    之前，而不是让客户端吃一个注定失败的立即 429。
+
+    轮询节奏：睡到「已知最早可用点」与「轮询间隔」的较小者。冷却剩余是
+    准的，可以整段睡过去；中间醒来的意义是其他并发请求可能提前释放槽位
+    （结算/退回会改窗口与桶），醒来重扫一遍就知道。
+
+    返回 None = 有槽位可用（调用方直接进主循环）；返回 JSONResponse = 429
+    （预算耗尽或排队已满），必带 Retry-After。每次排队在结束时记一行日志
+    （等待 ms、轮询次数、最终选中的账号或 429 原因）。
+    """
+    global _queue_waiters
+    t0 = time.monotonic()
+    waits, reasons = _scan_slot_waits(
+        attempts, natives, virtual,
+        allow_quota_limited=allow_quota_limited,
+        prompt_est=prompt_est, output_est=output_est,
+    )
+    next_wake = min(waits) if waits else 0.0
+    if next_wake <= 0.0:
+        return None  # 至少一把 key 立即可用，无需排队
+
+    # 排队容量上限：超过就立即拒绝，把退避节奏交给客户端（Retry-After 指向
+    # 最早可用槽位），防止瞬时洪峰变成持久的连接堆积。
+    if _queue_waiters >= _QUEUE_MAX_WAITERS:
+        log.warning("slot_queue_full", channel_id=channel.id, virtual_model=virtual,
+                    waiters=_queue_waiters, max_waiters=_QUEUE_MAX_WAITERS,
+                    next_wake_s=round(next_wake, 1),
+                    blocked_by=reasons[waits.index(next_wake)], stream=stream)
+        return _rate_limited_response(
+            f"网关排队已满，请 {ceil_div_seconds(next_wake)} 秒后重试", next_wake
+        )
+
+    _queue_waiters += 1
+    polls = 0
+    try:
+        while True:
+            polls += 1
+            if next_wake <= 0.0:
+                break  # 有槽位可用（先查就绪再查预算：槽位已到手就不该再 429）
+            remaining = deadline - time.monotonic()
+            if next_wake > remaining:
+                # 已知等不到（预算耗尽，或最早可用点在预算之外）——立即 429，
+                # 别让注定失败的请求白占着连接继续轮询。
+                wait_ms = int((time.monotonic() - t0) * 1000)
+                blocked_by = reasons[waits.index(next_wake)]
+                log.info("slot_wait_timeout", channel_id=channel.id,
+                         virtual_model=virtual, wait_ms=wait_ms, polls=polls,
+                         next_wake_s=round(next_wake, 1), blocked_by=blocked_by,
+                         retry_after_s=ceil_div_seconds(next_wake), stream=stream)
+                text = _SLOT_REASON_MESSAGES.get(blocked_by, "上游暂无可用槽位")
+                return _rate_limited_response(
+                    f"{text}，请 {ceil_div_seconds(next_wake)} 秒后重试", next_wake
+                )
+            await asyncio.sleep(min(next_wake, _QUEUE_POLL_INTERVAL, remaining))
+            waits, reasons = _scan_slot_waits(
+                attempts, natives, virtual,
+                allow_quota_limited=allow_quota_limited,
+                prompt_est=prompt_est, output_est=output_est,
+            )
+            next_wake = min(waits) if waits else 0.0
+    finally:
+        _queue_waiters -= 1
+
+    ready_idx = next((i for i, w in enumerate(waits) if w <= 0.0), 0)
+    _ready_tier, ready_key = attempts[ready_idx]
+    log.info("slot_wait_done", channel_id=channel.id, virtual_model=virtual,
+             key_id=ready_key.id, provider_id=ready_key.provider_id,
+             account_label=ready_key.account_label,
+             wait_ms=int((time.monotonic() - t0) * 1000), polls=polls,
+             waiters_after=_queue_waiters, stream=stream)
+    return None
+
+
 async def route_chat_completions(
-    channel: Channel, body: dict, db: AsyncSession, *, _retry_round: int = 0
+    channel: Channel, body: dict, db: AsyncSession, *,
+    _retry_round: int = 0, _deadline: float | None = None,
 ) -> JSONResponse | StreamingResponse:
     virtual = channel.virtual_model
     stream = bool(body.get("stream"))
@@ -487,74 +661,24 @@ async def route_chat_completions(
     last_error = "无可用上游"
     allow_quota_limited, allow_account_limited = _cooldown_exemptions(attempts, virtual)
 
-    # ── TPM 预算准入 ────────────────────────────────────────────────
-    # 先看有没有哪把候选 key 当前预算放得下本请求。全放不下时：
-    # 等得不久（≤ MTT_TOKEN_BUCKET_TPM_MAX_WAIT）就短暂等待再进主循环，
-    # 等太久则直接 429 + 精确 Retry-After——不把注定 429 的请求发出去。
-    min_wait: float | None = None
-    for tier, key in attempts:
-        if account_is_rate_limited(key.provider_id, key.account_label) and not allow_account_limited:
-            continue
-        if model_quota_is_limited(key.id, virtual) and not allow_quota_limited:
-            continue
-        native_check = await resolve_native(virtual, tier.provider_id, db)
-        wait = tpm_wait(
-            key.provider_id, key.account_label, native_check,
-            _reserve_estimate(native_check, prompt_est, output_est),
-        )
-        if wait <= 0.0:
-            min_wait = 0.0
-            break
-        min_wait = wait if min_wait is None else min(min_wait, wait)
+    # 排队等待预算：本请求在网关内等待槽位的总 deadline。重试轮（_retry_round）
+    # 共享同一 deadline，保证「排队+上游响应」的总持留不随轮数叠加。
+    deadline = _deadline if _deadline is not None else time.monotonic() + _QUEUE_WAIT_BUDGET
+    natives = [await resolve_native(virtual, tier.provider_id, db) for tier, _ in attempts]
 
-    if min_wait and min_wait > 0.0:
-        if min_wait > max_wait_seconds():
-            secs = ceil_div_seconds(min_wait)
-            log.info("tpm_budget_exhausted_429", channel_id=channel.id,
-                     virtual_model=virtual, wait_s=round(min_wait, 1))
-            return JSONResponse(
-                status_code=429,
-                headers={"Retry-After": str(secs)},
-                content={"error": {
-                    "message": f"本分钟 token 预算不足，请 {secs} 秒后重试",
-                    "type": "rate_limited",
-                }},
-            )
-        log.info("tpm_wait", channel_id=channel.id, virtual_model=virtual,
-                 wait_s=round(min_wait, 2))
-        await asyncio.sleep(min_wait + 0.05)  # 多等 50ms 让窗口真正滚过去
-
-    # 全部账号在限流冷却中。
-    #
-    # 关键：这里要等的是**最早恢复的那把 key**，不是最后恢复的。只要有一把
-    # 解除冷却，本次请求就能发出去。旧实现取 max(剩余冷却)——6 把 key 里 5 把
-    # 冷却 60 秒、1 把只冷却 20 秒时，也要等 60 秒，白白丢掉那把 20 秒就能用的
-    # 容量。改取 min：20 秒后即可发出。
-    #
-    # 剩余冷却在等待上限内（见 inline_wait_ceiling，跟随退避档位）就**在网关内部
-    # 等掉**再发，而不是甩 429 让客户端重连。这是消除 ZCode「重新连接中 N/10」的
-    # 关键：客户端拿到 429 会先做自己的重试退避（几秒到十几秒）+ 重建连接。
-    if attempts and all(
-        account_rate_limited_remaining(k.provider_id, k.account_label) > _FRESH_COOLDOWN_SEC
-        for _, k in attempts
-    ):
-        # 最早恢复的那把 key 还要等多久
-        earliest = min(
-            account_rate_limited_remaining(k.provider_id, k.account_label)
-            for _, k in attempts
-        )
-        if earliest <= inline_wait_ceiling():
-            log.info("cooldown_wait_inline", channel_id=channel.id,
-                     virtual_model=virtual, wait_s=round(earliest, 1))
-            await asyncio.sleep(earliest + 0.1)
-        else:
-            log.info("all_fresh_cooldown_429", channel_id=channel.id,
-                     virtual_model=virtual, retry_after_s=int(earliest))
-            return JSONResponse(
-                status_code=429,
-                headers={"Retry-After": str(ceil_div_seconds(earliest))},
-                content={"error": {"message": "所有上游账号处于限流冷却期", "type": "rate_limited"}},
-            )
+    # ── 账号获取阶段排队（流式与非流式一律生效）────────────────────
+    # 必须在向上游发起请求（尤其是开流）之前完成：拿不到槽位就在网关内
+    # 轮询等待（轮转检查全池，谁先可用谁先发），预算耗尽才 429。
+    # 原来的 TPM 预检与全池冷却等待都收编到这里——旧的三段等待各自为政、
+    # 可叠加到 90s+，现在一个 deadline 钳住全部。
+    slot_resp = await _wait_for_slot(
+        channel, attempts, natives, virtual,
+        allow_quota_limited=allow_quota_limited,
+        prompt_est=prompt_est, output_est=output_est,
+        deadline=deadline, stream=stream,
+    )
+    if slot_resp is not None:
+        return slot_resp
 
     budget_blocked_wait: float | None = None
     rpm_blocked = False  # 本次请求内是否有 key 被 RPM 桶挡下（限速，非故障）
@@ -565,10 +689,13 @@ async def route_chat_completions(
     # 命中 65.8k，实际只占 232 token），换 key 要重算整段前缀。首选 key 只是
     # 短暂冷却（≤ MTT_RELAY_SHORT_COOLDOWN_WAIT）时，等它比换一把划算得多。
     # attempts 已按亲和顺序排列，attempts[0] 就是该会话的首选 key。
+    # 亲和等待也计入排队预算：剩不下就放弃等它，主循环守卫会跳过仍在冷却的
+    # 首选 key，落到排队阶段已确认就绪的后续候选上。
     if attempts:
         _pref_tier, _pref_key = attempts[0]
         _pref_wait = account_rate_limited_remaining(_pref_key.provider_id, _pref_key.account_label)
-        if 0 < _pref_wait <= _SHORT_COOLDOWN_WAIT and not allow_account_limited:
+        _budget_left = deadline - time.monotonic()
+        if 0 < _pref_wait <= min(_SHORT_COOLDOWN_WAIT, _budget_left) and not allow_account_limited:
             log.info("affinity_wait_for_key", channel_id=channel.id,
                      key_id=_pref_key.id, wait_s=round(_pref_wait, 1))
             await asyncio.sleep(_pref_wait + 0.1)
@@ -900,72 +1027,42 @@ async def route_chat_completions(
     cooling = [r for r in remaining if r > 0]
     if cooling and (last_error.startswith("HTTP 429") or _upstream_calls == 0):
         earliest = min(cooling)
-        # 冷却在等待上限内 → 在网关内部等掉再重来一轮，而不是把 429 甩给客户端。
-        #
-        # 为什么必须在**这里**也等：上面的入队等待只在"所有候选 key 都在冷却"
-        # 时生效；而主循环会把 key 逐个打成 429（每打一把就多一把进冷却），
-        # 走完循环时最后一把刚被打冷、其余可能已解冻——不满足 all() 条件，
-        # 于是原实现在这里直接返回 429。实测 8 并发全 200 后，24 并发仍有
-        # 6 次 429、但 retry_after 只有 20 秒（远小于等待上限 60 秒），
-        # 本可以等掉却甩给了客户端。
-        #
-        # 只重来一轮（_retry_round 守卫）：等掉一轮冷却后仍失败就是真没有容量，
-        # 继续等只会把客户端连接拖长，此时返回 429 + 真实 Retry-After 才对。
-        #
-        # 阈值用 _SHORT_COOLDOWN_WAIT 而非 inline_wait_ceiling()：这里等的是
-        # "上游 429 后的自然恢复"（实测 20–32 秒），超过这个量级说明不是普通
-        # 恢复而是容量真被打满——此时等待创造不出容量，只会让注定失败的请求
-        # 多等一轮。实测 20 并发下用大上限等待，429 的返回时间从 24 秒被拖到
-        # 40 秒（等完还是 429），属于纯粹的体验劣化。
-        if earliest <= _SHORT_COOLDOWN_WAIT and _retry_round < 1:
-            log.info("cooling_wait_then_retry", channel_id=channel.id,
-                     virtual_model=virtual, wait_s=round(earliest, 1))
-            await asyncio.sleep(earliest + 0.1)
+        # 主循环会把 key 逐个打成 429（每打一把就多一把进冷却），走完循环时
+        # 最后一把刚被打冷——这里必须再给一次机会，否则就是把刚造出来的冷却
+        # 甩给客户端。等待交给入口的排队阶段统一轮询（重试轮共享同一 deadline，
+        # 总持留不随轮数叠加）；预算剩不下 earliest 时立即 429 + Retry-After，
+        # 别把注定失败的请求再塞回排队。只重来一轮（_retry_round 守卫）：等掉
+        # 一轮冷却后仍失败就是真没有容量，继续等只会拖长客户端连接。
+        if earliest <= deadline - time.monotonic() and _retry_round < 1:
+            log.info("cooling_retry_round", channel_id=channel.id,
+                     virtual_model=virtual, wait_s=round(earliest, 1),
+                     round=_retry_round + 1)
             return await route_chat_completions(
-                channel, body, db, _retry_round=_retry_round + 1
+                channel, body, db, _retry_round=_retry_round + 1, _deadline=deadline
             )
         secs = ceil_div_seconds(earliest)
         log.info("all_failed_accounts_cooling_429", channel_id=channel.id,
                  virtual_model=virtual, retry_after_s=secs)
-        return JSONResponse(
-            status_code=429,
-            headers={"Retry-After": str(secs)},
-            content={"error": {
-                "message": f"上游账号均已限流，请 {secs} 秒后重试",
-                "type": "rate_limited",
-            }},
-        )
+        return _rate_limited_response(f"上游账号均已限流，请 {secs} 秒后重试", earliest)
 
     if budget_blocked_wait is not None:
         # 有候选 key 但全部被 TPM 预算挡住（走到这里说明等待也没等到）。
         secs = ceil_div_seconds(budget_blocked_wait)
         log.info("tpm_budget_blocked_429", channel_id=channel.id,
                  virtual_model=virtual, wait_s=round(budget_blocked_wait, 1))
-        return JSONResponse(
-            status_code=429,
-            headers={"Retry-After": str(secs)},
-            content={"error": {
-                "message": f"本分钟 token 预算不足，请 {secs} 秒后重试",
-                "type": "rate_limited",
-            }},
-        )
+        return _rate_limited_response(f"本分钟 token 预算不足，请 {secs} 秒后重试",
+                                      budget_blocked_wait)
 
     if rpm_blocked and _upstream_calls == 0:
         # 所有候选 key 都被 RPM 桶挡下，一次上游都没发。
         # 这是**限速**，不是故障：必须返回 429 + Retry-After，不能落到 502
         # （客户端会把 502 当网关挂了而立刻猛重试，反而加剧限流）。
         # burst 收到 1 之后这条路径会明显变频繁，所以单独处理。
+        # RPM 桶按 60 秒窗口补充，等待上限取窗口长度。
         secs = ceil_div_seconds(60.0)
         log.info("rpm_bucket_blocked_429", channel_id=channel.id,
                  virtual_model=virtual, retry_after_s=secs)
-        return JSONResponse(
-            status_code=429,
-            headers={"Retry-After": str(secs)},
-            content={"error": {
-                "message": f"上游请求条数已达上限，请 {secs} 秒后重试",
-                "type": "rate_limited",
-            }},
-        )
+        return _rate_limited_response(f"上游请求条数已达上限，请 {secs} 秒后重试", 60.0)
 
     log.warning(
         "all_upstreams_failed",
