@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api import alerts, auth, channels, dashboard, groups, keys, logs, pricing, providers, relay
+from app.api import alerts, anthropic, auth, channels, dashboard, groups, keys, logs, pricing, providers, relay
 from app.api import settings as settings_api
 from app.config import settings
 from app.core.cache import close_redis, init_redis
@@ -96,4 +96,5 @@ app.include_router(settings_api.router)
 app.include_router(pricing.router)
 app.include_router(logs.router)
 app.include_router(relay.router)
+app.include_router(anthropic.router)  # Anthropic Messages 兼容端点（/v1/messages）
 app.include_router(alerts.router)

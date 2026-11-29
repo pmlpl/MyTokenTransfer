@@ -6,6 +6,17 @@
       <div class="info-line">
         <span class="k">
           <n-tag size="small" type="success" :bordered="false">固定</n-tag>
+          <n-tag size="small" :bordered="false">OpenAI</n-tag>
+        </span>
+        <code class="url-code">{{ fixedUrl }}/v1</code>
+        <n-button size="small" quaternary aria-label="复制固定地址" @click="copy(`${fixedUrl}/v1`)">
+          <template #icon><n-icon :component="CopyOutline" /></template>
+        </n-button>
+      </div>
+      <div class="info-line">
+        <span class="k">
+          <n-tag size="small" type="success" :bordered="false">固定</n-tag>
+          <n-tag size="small" type="warning" :bordered="false">Anthropic</n-tag>
         </span>
         <code class="url-code">{{ fixedUrl }}</code>
         <n-button size="small" quaternary aria-label="复制固定地址" @click="copy(fixedUrl)">
@@ -15,9 +26,20 @@
       <div class="info-line">
         <span class="k">
           <n-tag size="small" :bordered="false">本机</n-tag>
+          <n-tag size="small" :bordered="false">OpenAI</n-tag>
         </span>
         <code class="url-code">{{ baseUrl }}/v1</code>
         <n-button size="small" quaternary aria-label="复制本机地址" @click="copy(`${baseUrl}/v1`)">
+          <template #icon><n-icon :component="CopyOutline" /></template>
+        </n-button>
+      </div>
+      <div class="info-line">
+        <span class="k">
+          <n-tag size="small" :bordered="false">本机</n-tag>
+          <n-tag size="small" type="warning" :bordered="false">Anthropic</n-tag>
+        </span>
+        <code class="url-code">{{ baseUrl }}</code>
+        <n-button size="small" quaternary aria-label="复制本机地址" @click="copy(baseUrl)">
           <template #icon><n-icon :component="CopyOutline" /></template>
         </n-button>
       </div>
@@ -30,7 +52,7 @@
       </div>
       <div class="info-line">
         <span class="k">鉴权</span>
-        <code>Authorization: Bearer &lt;API Key&gt;</code>
+        <code>Authorization: Bearer &lt;API Key&gt;（Anthropic 客户端同认 x-api-key）</code>
       </div>
       <div class="info-line">
         <span class="k">模型</span>
@@ -157,10 +179,11 @@ import { api, type CallLogItem } from '@/api'
 import PageHeader from '@/design/components/PageHeader.vue'
 import DataCard from '@/design/components/DataCard.vue'
 
-// 固定接入地址：Tailscale 虚拟网络 IP，不随物理网络（WiFi/热点）变化
+// 固定接入地址（根，不带 /v1）：Tailscale 虚拟网络 IP，不随物理网络（WiFi/热点）变化
 // 走 http + IP：不用 ts.net 域名 —— HTTPS 证书那套（tailscale serve）要额外
 // 绑定 443、且经反向代理时跳转会掉 scheme，对自用网关不划算。
-const fixedUrl = 'http://100.83.19.7:8085/v1'
+// OpenAI 客户端拼 /v1；Anthropic SDK 自己拼 /v1/messages，base 不能带 /v1。
+const fixedUrl = 'http://100.83.19.7:8085'
 
 // 当前网络入口：跟随浏览器访问来源（dev=vite 5175，prod=nginx 8085）
 const baseUrl = window.location.origin
@@ -400,8 +423,11 @@ onMounted(async () => {
 }
 .info-line .k {
   color: var(--app-text-secondary, #64748b);
-  width: 70px;
+  min-width: 70px;
   flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 4px;
 }
 .info-line code {
   background: var(--app-hover-bg, #f5f7fa);

@@ -55,8 +55,13 @@
                 <n-input :value="gwBaseUrl" readonly style="flex: 1" />
               </div>
               <div class="gw-row">
+                <span class="gw-label">Anthropic</span>
+                <n-input :value="gwAnthropicBaseUrl" readonly style="flex: 1" />
+              </div>
+              <div class="gw-row">
                 <span class="gw-label">鉴权</span>
                 <n-tag type="info" size="small">Authorization: Bearer {{ authHeaderTemplate }}</n-tag>
+                <n-tag type="info" size="small">x-api-key: {{ authHeaderTemplate }}</n-tag>
               </div>
               <div class="gw-row">
                 <span class="gw-label">Token</span>
@@ -115,11 +120,14 @@ async function onChangePwd() {
 }
 
 // —— Gateway 信息（URL 推导 + API 取 token）——
-const gwBaseUrl = computed(() => {
+const gwRootUrl = computed(() => {
   const { protocol, hostname } = window.location
   const port = window.location.port ? `:${window.location.port}` : ''
-  return `${protocol}//${hostname}${port}/v1/`
+  return `${protocol}//${hostname}${port}`
 })
+// OpenAI 客户端 base 带 /v1；Anthropic SDK 自己拼 /v1/messages，base 不能带 /v1
+const gwBaseUrl = computed(() => `${gwRootUrl.value}/v1/`)
+const gwAnthropicBaseUrl = gwRootUrl
 const authHeaderTemplate = '<GATEWAY_TOKEN>'
 
 const gatewayToken = ref('')
