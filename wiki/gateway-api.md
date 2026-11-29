@@ -26,7 +26,7 @@ Auth     : Authorization: Bearer <GATEWAY_TOKEN>
 
 | 项 | 说明 |
 | --- | --- |
-| 依赖 | `core/deps.py: require_gateway`，挂在整个 `/v1` 路由上 |
+| 依赖 | `core/deps.py: require_gateway`，挂在整个 `/v1` 路由上（`/v1/messages*` 除外，见第 8 节） |
 | 头 | `Authorization: Bearer <GATEWAY_TOKEN>` |
 | 缺失 | `401 Missing gateway token` |
 | 不匹配 | `401 Invalid gateway token`（`hmac.compare_digest` 常数时间比对） |
@@ -40,8 +40,10 @@ Auth     : Authorization: Bearer <GATEWAY_TOKEN>
 | `POST` | `/v1/embeddings` | 向量嵌入 |
 | `POST` | `/v1/images/generations` | 生图 |
 | `GET` | `/v1/models` | 列出所有启用通道对应的虚拟模型（附 `context_length`） |
+| `POST` | `/v1/messages` | **Anthropic Messages 兼容**（支持 `stream`）；边缘翻译层转 OpenAI 格式走同一套管线，见第 8 节 |
+| `POST` | `/v1/messages/count_tokens` | Anthropic token 计数（粗略估算值） |
 
-三个 POST 端点有共同的**前置校验**（`api/relay.py`）：
+前四个端点有共同的**前置校验**（`api/relay.py`）：
 
 1. 请求体必须能解析为 JSON —— 否则 `400 请求体不是合法 JSON`
 2. 必须有 `model` 字段 —— 否则 `400 缺少 model 字段`
@@ -237,7 +239,60 @@ curl http://127.0.0.1:8085/v1/models -H "Authorization: Bearer $GATEWAY_TOKEN"
 
 ---
 
-## 8. 客户端接入示例
+## 8. `POST /v1/messages`（Anthropic Messages 兼容）
+
+**边缘适配层**：Anthropic 请求 → 翻译成 OpenAI 格式 → 走**现有的** chat completions 管线（渠道调度 / key 池 / RPM·TPM 令牌桶 / 排队 / 五级降级 / ModelMapping / 用量统计全部照常生效）→ OpenAI 响应 → 翻译回 Anthropic 格式。协议翻译在 `relay/anthropic_translate.py`，端点在 `api/anthropic.py`。
+
+路径必须是 `/v1/messages`：anthropic SDK 在 base_url 后直接拼这个路径。**`ANTHROPIC_BASE_URL` 结尾不要带 `/v1`**。
+
+### 鉴权（与其它 `/v1/*` 不同）
+
+`x-api-key: <GATEWAY_TOKEN>`（anthropic SDK 默认）与 `Authorization: Bearer <GATEWAY_TOKEN>`（Claude Code 的 AUTH_TOKEN 模式）**两种头都收**，校验同一个网关令牌；错误一律返回 Anthropic 错误壳的 401。
+
+### 请求翻译（Anthropic → OpenAI）
+
+| Anthropic | OpenAI |
+| --- | --- |
+| `system`（字符串或 blocks 数组，blocks 取文本拼接） | 一条 `{role:"system"}` 消息（置首） |
+| 字符串 content / text block | 原样文本 |
+| assistant 的 `tool_use` block | `tool_calls:[{id, type:"function", function:{name, arguments: JSON.stringify(input)}}]` |
+| user 的 `tool_result` block | `{role:"tool", tool_call_id, content}`（多个 tool_result 各自一条，先于正文 user 消息） |
+| `image` block（base64 source） | `{type:"image_url", image_url:{url:"data:<media_type>;base64,<data>"}}` |
+| `tools: [{name, description, input_schema}]` | `[{type:"function", function:{name, description, parameters: input_schema}}]` |
+| `tool_choice: {type:"auto"/"any"/"none"/"tool", name}` | `"auto"` / `"required"` / `"none"` / `{type:"function", function:{name}}` |
+| `max_tokens`（**必填**，缺失/非整数 400；`0` 合法——预热 prompt cache 用） | `max_tokens` |
+| `temperature` / `top_p` / `stop_sequences` | 原样 / 原样 / `stop` |
+| `stream: true` | `stream: true` |
+| `cache_control` / `metadata` / `top_k` 等专有字段 | **丢弃**，不透传上游 |
+
+### 响应翻译（OpenAI → Anthropic，非流式）
+
+- `choices[0].message.content` → `[{type:"text", text}]`；`tool_calls` → `[{type:"tool_use", id, name, input}]`（与 text 并存时 text 块在前）
+- `finish_reason` 映射：`stop→end_turn`、`length→max_tokens`、`tool_calls→tool_use`、`content_filter→refusal`、其它→`end_turn`
+- `usage`：`prompt_tokens→input_tokens`、`completion_tokens→output_tokens`
+- `model` 回填客户端请求的**虚拟模型名**
+
+### 流式翻译（OpenAI SSE → Anthropic 事件流，边收边翻不缓存）
+
+- 首 chunk → `message_start`（带 `input_tokens`，首 chunk 没 usage 时先 0，末尾 `message_delta` 补 `output_tokens`）+ `ping`
+- `delta.content` 首片段 → `content_block_start {type:"text"}`，后续 → `content_block_delta {type:"text_delta"}`
+- `delta.tool_calls[i]` 首片段（含 id/name）→ `content_block_start {type:"tool_use", id, name}`，后续 arguments 增量 → `content_block_delta {type:"input_json_delta", partial_json}`
+- `[DONE]` → 依次 `content_block_stop`（每个已开块）→ `message_delta {stop_reason, usage:{output_tokens}}` → `message_stop`
+- 事件格式 `event: <name>\ndata: <json>\n\n`，块 index 从 0 递增（按首次出现顺序）
+- 上游吐 `{"error":...}` → `event: error` 后终止
+- 生图渠道 + `stream:true`（上游无流式）：完整消息合成合法事件流一次性吐出
+
+### 错误映射
+
+统一外壳 `{"type":"error","error":{"type","message"}}`：`400 invalid_request_error` / `401 authentication_error` / `402 billing_error` / `403 permission_error` / `404 not_found_error`（含未知模型）/ `409 conflict_error` / `413 request_too_large` / `429 rate_limit_error` / `500 api_error` / `502·503·529 overloaded_error` / `504 timeout_error`。网关的 429 排队响应**保留 `Retry-After` 头**。
+
+### `POST /v1/messages/count_tokens`
+
+Claude Code 会调；上游没有对应接口，返回粗略估算值（`{input_tokens: N}`，按字符数/3 + 每条消息 4 token + 工具 schema 折算），不查渠道配置。
+
+---
+
+## 9. 客户端接入示例
 
 ### curl
 
@@ -287,6 +342,33 @@ API Key             : <GATEWAY_TOKEN>
 Model               : <通道虚拟模型名>
 ```
 
+### Anthropic 客户端（anthropic SDK / Claude Code）
+
+```python
+from anthropic import Anthropic
+
+client = Anthropic(
+    base_url="http://<host>:<WEB_PORT>",   # 结尾不要带 /v1，SDK 自己拼 /v1/messages
+    api_key="<GATEWAY_TOKEN>",
+)
+msg = client.messages.create(
+    model="<通道虚拟模型名>",
+    max_tokens=1024,
+    messages=[{"role": "user", "content": "你好"}],
+)
+print(msg.content[0].text)
+```
+
+环境变量口径（Claude Code 同款）：
+
+```
+ANTHROPIC_BASE_URL=http://<host>:<WEB_PORT>   # 结尾不要带 /v1
+ANTHROPIC_API_KEY=<GATEWAY_TOKEN>
+MODEL_ID=<通道虚拟模型名>
+```
+
+Claude Code 可直接接入：`x-api-key` 与 `Authorization: Bearer` 两种鉴权头都收（见第 8 节）。
+
 ### 跨设备 / 远程
 
 配 Tailscale 之类的虚拟组网，让接入地址不随物理网络（WiFi / 热点）变化：
@@ -299,7 +381,7 @@ http://<Tailscale-IP>:<WEB_PORT>/v1
 
 ---
 
-## 9. 端到端配置流程
+## 10. 端到端配置流程
 
 网关不会自动认识任何模型，先把数据配进去。全部在管理台 Web UI 完成：
 
@@ -324,7 +406,7 @@ http://<Tailscale-IP>:<WEB_PORT>/v1
 
 ---
 
-## 10. 错误码对照
+## 11. 错误码对照
 
 | HTTP | 报错文本 | 触发点 | 处理 |
 | --- | --- | --- | --- |
@@ -333,6 +415,7 @@ http://<Tailscale-IP>:<WEB_PORT>/v1
 | `401` | `Missing gateway token` | `require_gateway` | 加 `Authorization` 头 |
 | `401` | `Invalid gateway token` | `require_gateway` | 令牌对不上根 `.env` 的 `GATEWAY_TOKEN` |
 | `404` | `未找到 model '<x>' 对应的通道` | `_load_channel` | 通道未建 / `is_active=false` / 名字不一致 |
+| 同上全部 | `/v1/messages` 的 400/401/404 等 | `api/anthropic.py` | 同名报错但外壳是 Anthropic 格式 `{"type":"error","error":{...}}`，见第 8 节 |
 | `503` | 上游全部候选耗尽 | `relay/gateway.py` | 五级兜底全试过，见 [scheduling.md](scheduling.md)；查告警与日志页 |
 | 上游原样 | 上游 4xx/5xx 响应体 | 单次尝试失败但整体成功时不会暴露 | 见调用日志 |
 

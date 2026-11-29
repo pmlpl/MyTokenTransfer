@@ -230,7 +230,7 @@ frontend/src/
 | --- | --- | --- |
 | 冷却/令牌桶状态在单进程内存（`_account_rate_limited_until`、`_model_quota_limited_until`、`token_bucket._buckets`，排队计数 `gateway._queue_waiters`） | 多副本部署时各副本各有一份；重启丢冷却态 | 搬到 Redis（配置缓存已接线，冷却态待迁移） |
 | Redis 仅缓存配置 | ModelMapping / ModelPricing 已缓存；冷却态和令牌桶仍在内存 | 后续把 `_account_rate_limited_until` / `_model_quota_limited_until` / `token_bucket._buckets` 也搬到 Redis |
-| 未引入格式翻译层 | 只支持 OpenAI 兼容请求体；原生 Anthropic / Gemini 请求格式需客户端自行转换 | 需要时引入 LiteLLM 或自写转换 |
+| Anthropic 格式已接、Gemini 未接 | `/v1/messages` 用自研边缘翻译层（`app/relay/anthropic_translate.py`）翻成 OpenAI 格式走同一套管线；Gemini 原生格式仍需客户端自行转换 | Gemini 如需可参照 Anthropic 层的做法再加 |
 | 缓存亲和基于消息前缀哈希 | 4096 字符预算；同一 system + 开头消息的会话会聚到同一 key（这是**特性**，用于共享前缀缓存） | 无需改；但要知道会话分布不均属预期 |
 | 无 LICENSE | 默认保留所有权利 | 补 `LICENSE` + `pyproject.toml` 的 `license` 字段 |
 

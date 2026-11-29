@@ -270,7 +270,8 @@
 | 项 | 状态 | 说明 |
 | --- | --- | --- |
 | Redis | 热缓存已接线 | `ModelMapping` / `ModelPricing` 缓存已接 Redis（commit fc14053），不可用时降级 DB；冷却与令牌桶状态仍在单进程内存，多副本部署不共享 |
-| 原生 Anthropic / Gemini 格式翻译 | 未接入 | 请求体翻译未做（探测层已支持 `anthropic` / `gemini_models` 两种方式）；如需可考虑引入 LiteLLM |
+| 原生 Anthropic 格式翻译 | 已接入 | `POST /v1/messages`（含流式 + `count_tokens`）走自研边缘翻译层（`app/relay/anthropic_translate.py`），翻译成 OpenAI 格式复用现有转发管线；鉴权收 `x-api-key` / `Bearer` 两种头 |
+| 原生 Gemini 格式翻译 | 未接入 | 探测层已支持 `gemini_models` 方式；如需可参照 Anthropic 翻译层的做法再加 |
 | LICENSE | 缺失 | 无 `LICENSE` 文件，`pyproject.toml` / `package.json` 也无 license 字段 |
 | `.zcode/plans/` | 内容过时 | 早期实施方案写的是 LiteLLM / asyncmy / Element Plus，实际落地为 httpx / aiomysql / Naive UI |
 | 多副本水平扩展 | 不可用 | 依赖单进程内存状态；需先把冷却与令牌桶状态外置 |

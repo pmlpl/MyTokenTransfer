@@ -165,6 +165,10 @@
 | `POST` | `/v1/images/generations` | 生图 |
 | `GET` | `/v1/images/download` | 代取图片并以附件返回（CDN 无 CORS，供 Playground 下载用） |
 | `GET` | `/v1/models` | 已启用通道对应的虚拟模型列表 + `context_length` + `type` |
+| `POST` | `/v1/messages` | **Anthropic Messages 兼容**（`api/anthropic.py`，支持 `stream`）；翻译成 OpenAI 格式走同一套转发管线 |
+| `POST` | `/v1/messages/count_tokens` | Anthropic token 计数（上游无对应接口，返回粗略估算值） |
+
+`/v1/messages` 鉴权收 `x-api-key`（anthropic SDK）与 `Authorization: Bearer`（Claude Code AUTH_TOKEN 模式）两种头，均校验同一个 `GATEWAY_TOKEN`；其余 `/v1/*` 仍只认 Bearer。
 
 详细契约（请求体、流式、错误码）见 [gateway-api.md](gateway-api.md)。
 
@@ -185,9 +189,10 @@
 | `alerts.py` | 2 |
 | `settings.py` | 1 |
 | `relay.py` | 5 |
-| **小计** | **44** |
+| `anthropic.py` | 2 |
+| **小计** | **46** |
 | `main.py`（`/health`） | +1 |
-| **合计** | **45** |
+| **合计** | **47** |
 
 ---
 

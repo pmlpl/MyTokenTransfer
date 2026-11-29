@@ -37,6 +37,7 @@
 | --- | --- |
 | 多账号密钥统一管理 | Fernet 静态加密存储、掩码展示、分组、标签、权重、批量健康测试 |
 | OpenAI 兼容转发 | `/v1/chat/completions`（含流式 SSE）、`/v1/embeddings`、`/v1/images/generations`、`/v1/models` |
+| Anthropic 兼容转发 | `/v1/messages`（含流式 SSE）+ `/v1/messages/count_tokens`：anthropic SDK / Claude Code 直连 |
 | 多账号密钥池 + 五级兜底 | 见 [调度与兜底](#调度与兜底)；支持跨供应商 fallback（带虚拟模型 → 原生模型名映射） |
 | 密钥 × 模型细粒度状态 | 状态不再只有「整把 key 好坏」，而是落到 (key, 模型) 维度：某模型积分池 429 只冷却该组合 |
 | 令牌桶事前控速 | **双层令牌桶**：RPM 桶按 (key, 模型) 限请求数 + TPM 桶按 (账号, 模型) 限 token 数；响应后按实际 usage 修正 TPM 桶。与「事后 429 冷却」互补，从源头减少 429 |
@@ -356,7 +357,7 @@ for chunk in stream:
 
 ### 4. 接入各类 OpenAI 兼容客户端
 
-因为只有 `/v1/*` 四个标准端点，任何「OpenAI 兼容」客户端都能直接用：Cline / Cursor / Continue / Dify / LangChain `ChatOpenAI` / 自研 Agent。填两个字段即可：
+因为只有 `/v1/*` 标准端点，任何「OpenAI 兼容」客户端都能直接用：Cline / Cursor / Continue / Dify / LangChain `ChatOpenAI` / 自研 Agent。填两个字段即可：
 
 ```
 API Base / Base URL : http://<host>:<WEB_PORT>/v1
@@ -364,7 +365,36 @@ API Key             : <GATEWAY_TOKEN>
 Model               : <通道虚拟模型名>
 ```
 
-### 5. 跨设备 / 远程接入
+### 5. 接入 Anthropic 客户端（anthropic SDK / Claude Code）
+
+网关提供 Anthropic Messages 兼容端点 `POST /v1/messages`（含流式），协议在边缘层翻译成 OpenAI 格式走同一套转发管线——渠道调度 / 密钥池 / RPM·TPM / 排队 / 五级降级 / 用量统计对 Anthropic 客户端同样生效，**不是**另起一条调用链。
+
+```python
+from anthropic import Anthropic
+
+client = Anthropic(
+    base_url="http://<host>:<WEB_PORT>",   # 结尾不要带 /v1，SDK 自己拼 /v1/messages
+    api_key="<GATEWAY_TOKEN>",              # 复用网关统一令牌
+)
+msg = client.messages.create(
+    model="<通道虚拟模型名>",
+    max_tokens=1024,                        # Anthropic 协议必填
+    messages=[{"role": "user", "content": "你好"}],
+)
+print(msg.content[0].text)
+```
+
+环境变量口径（Claude Code 同款）：
+
+```
+ANTHROPIC_BASE_URL=http://<host>:<WEB_PORT>   # 结尾不要带 /v1
+ANTHROPIC_API_KEY=<GATEWAY_TOKEN>
+MODEL_ID=<通道虚拟模型名>
+```
+
+Claude Code 可直接接入：`x-api-key`（anthropic SDK 默认）与 `Authorization: Bearer`（Claude Code 的 AUTH_TOKEN 模式）两种鉴权头都收，校验同一个 `GATEWAY_TOKEN`。
+
+### 6. 跨设备 / 远程接入
 
 本项目的设计用法是配 Tailscale 之类的虚拟组网，让固定 IP 不随物理网络（WiFi/热点）变化：
 
@@ -374,7 +404,7 @@ Base URL: http://<Tailscale-IP>:<WEB_PORT>/v1     # 管理台 Playground 页的�
 
 前提是 `WEB_PORT` 在宿主机上可被组网内其他设备访问（nginx 绑定 `0.0.0.0`），且这些设备已加入同一 Tailscale 网络。
 
-### 6. 备份 / 迁移密钥池
+### 7. 备份 / 迁移密钥池
 
 管理台密钥页的「导出」会生成加密包（`PBKDF2-SHA256`、200,000 次迭代、随机盐、口令不落库），「导入」时用同一口令解开。对应接口 `POST /keys/export` 与 `POST /keys/import`。**口令丢了密文不可恢复。**
 
@@ -419,7 +449,7 @@ Base URL: http://<Tailscale-IP>:<WEB_PORT>/v1     # 管理台 Playground 页的�
 | 测试 | pytest（内存 SQLite，不依赖 MySQL） |
 | 部署 | Docker Compose（MySQL 3307 / Redis / backend 8082 / 前端 nginx 对外入口） |
 
-未引入 LiteLLM 等格式翻译层：原生 Anthropic / Gemini 格式的请求体翻译暂未接入（探测层已支持 `anthropic` / `gemini_models` 两种探测方式）。后续如需再考虑引入。
+未引入 LiteLLM 等格式翻译层：**Anthropic Messages 格式已用自研边缘翻译层接入**（`app/relay/anthropic_translate.py`，协议翻译与调度解耦）；Gemini 原生格式暂未接入（探测层已支持 `gemini_models` 探测方式），如需可参照 Anthropic 层的做法再加。
 
 ## 项目结构
 
@@ -427,16 +457,17 @@ Base URL: http://<Tailscale-IP>:<WEB_PORT>/v1     # 管理台 Playground 页的�
 MyTokenTransfer/
 ├─ backend/
 │  ├─ app/
-│  │  ├─ api/            # 43 个管理台 + 网关端点（auth/keys/providers/groups/
-│  │  │                  #   channels/pricing/logs/alerts/settings/dashboard/relay）
+│  │  ├─ api/            # 46 个管理台 + 网关端点（auth/keys/providers/groups/
+│  │  │                  #   channels/pricing/logs/alerts/settings/dashboard/relay/anthropic）
 │  │  ├─ core/           # config / deps(鉴权) / security(加解密) / scheduler / structlog
 │  │  ├─ models/         # 12 张 SQLAlchemy 表
-│  │  ├─ relay/          # gateway / balancer / token_bucket / accounting / errors / 日志中间件
+│  │  ├─ relay/          # gateway / balancer / token_bucket / accounting / errors /
+│  │  │                  #   anthropic_translate(协议翻译) / 日志中间件
 │  │  ├─ schemas/        # Pydantic 请求响应模型
 │  │  ├─ services/       # health_check / alerts / usage / key(导入导出)
 │  │  ├─ alembic/        # 数据库迁移（8 个版本）
 │  │  └─ main.py         # FastAPI 装配：路由注册 / CORS / lifespan / GET /health
-│  ├─ tests/             # 7 个测试文件，59 个用例，内存 SQLite
+│  ├─ tests/             # 16 个测试文件，283 个用例，内存 SQLite
 │  ├─ Dockerfile         # 多阶段构建（builder → runtime）
 │  ├─ entrypoint.sh      # 等 DB → alembic upgrade head → uvicorn
 │  └─ pyproject.toml
