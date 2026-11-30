@@ -33,7 +33,7 @@ from app.relay.anthropic_translate import (
     translate_request,
     translate_response,
 )
-from app.relay.gateway import route_chat_completions, route_image_generations
+from app.relay.gateway import route_chat_completions, route_image_request
 
 router = APIRouter(prefix="/v1", tags=["relay-anthropic"])
 
@@ -92,10 +92,11 @@ async def create_message(request: Request, db: AsyncSession = Depends(get_db)):
     if not channel:
         return anthropic_error(404, f"未找到 model '{model}' 对应的通道", "not_found_error")
 
-    # 生图渠道走 chat 自动分发（与 /v1/chat/completions 同口径），结果包装成
-    # chat 格式后再翻译回 Anthropic
+    # 生图渠道走 chat 自动分发（与 /v1/chat/completions 同口径：消息带
+    # image block → 图生图，纯文本 → 文生图），结果包装成 chat 格式后再
+    # 翻译回 Anthropic
     if _is_image_channel(channel):
-        resp = await route_image_generations(channel, openai_body, db, wrap_as_chat=True)
+        resp = await route_image_request(channel, openai_body, db, wrap_as_chat=True)
     else:
         resp = await route_chat_completions(channel, openai_body, db)
 

@@ -26,5 +26,11 @@ class Settings(BaseSettings):
     # Redis（配置热缓存；不接线时优雅降级，回退 DB）
     REDIS_URL: str = "redis://127.0.0.1:6379/0"
 
+    # 商汤生图 watermark 的网关默认值（客户端未显式传时补入）。
+    # 官方默认 true（打日日新 Logo 水印），但这是商汤私有参数，标准 OpenAI
+    # 客户端（第三方生图 App 等）没有地方传，永远只能拿到带水印图，只能由
+    # 网关代补。无水印公测期免费、官方声明将来转付费，届时改回 true 即可。
+    SENSENOVA_IMAGE_WATERMARK: bool = False
+
 
 settings = Settings()

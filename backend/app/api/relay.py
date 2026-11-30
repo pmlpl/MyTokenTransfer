@@ -13,7 +13,13 @@ from app.core.deps import require_gateway
 from app.database import get_db
 from app.models import Channel, ModelPricing
 from app.relay.capabilities import is_image_model_name
-from app.relay.gateway import route_chat_completions, route_embeddings, route_image_generations
+from app.relay.gateway import (
+    route_chat_completions,
+    route_embeddings,
+    route_image_edits,
+    route_image_generations,
+    route_image_request,
+)
 from app.relay.image_fetch import assert_public_https_url
 
 router = APIRouter(
@@ -51,10 +57,11 @@ async def chat_completions(request: Request, db: AsyncSession = Depends(get_db))
     channel = await _load_channel(model, db)
     if not channel:
         raise HTTPException(status.HTTP_404_NOT_FOUND, f"未找到 model '{model}' 对应的通道")
-    # 生图渠道自动分发：agent 只调 chat/completions 时，转 images/generations
-    # 并把图片 URL 包装成聊天响应返回（多模态内容），客户端无需改任何配置
+    # 生图渠道自动分发：agent 只调 chat/completions 时，按消息里有没有参考图
+    # 决定转文生图还是图生图，并把图片 URL 包装成聊天响应返回（多模态内容），
+    # 客户端无需改任何配置
     if _is_image_channel(channel):
-        return await route_image_generations(channel, body, db, wrap_as_chat=True)
+        return await route_image_request(channel, body, db, wrap_as_chat=True)
     return await route_chat_completions(channel, body, db)
 
 
@@ -86,6 +93,42 @@ async def image_generations(request: Request, db: AsyncSession = Depends(get_db)
     if not channel:
         raise HTTPException(status.HTTP_404_NOT_FOUND, f"未找到 model '{model}' 对应的通道")
     return await route_image_generations(channel, body, db)
+
+
+@router.post("/images/edits")
+async def image_edits(request: Request, db: AsyncSession = Depends(get_db)):
+    """图生图/改图：参考图 + 编辑指令（商汤 U 系列为首个上游）。
+
+    商汤的 edits 是 JSON 接口（OpenAI 官方是 multipart，这里对齐商汤形状）：
+    `images` 为对象数组，每项 `{"image_url": "公网 URL 或 data:URL"}`，
+    最多 5 张，第 1 张为主编辑图；其余参数与 generations 相同。
+    """
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "请求体不是合法 JSON")
+    model = body.get("model")
+    if not model:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "缺少 model 字段")
+    images = body.get("images")
+    if not isinstance(images, list) or not images:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            '图生图缺少 images（参考图数组，每项 {"image_url": "公网 URL 或 data:URL"}）',
+        )
+    if len(images) > 5:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "参考图最多 5 张（商汤 U 系列上限）")
+    for item in images:
+        url = item.get("image_url") if isinstance(item, dict) else None
+        if not isinstance(url, str) or not url:
+            raise HTTPException(
+                status.HTTP_400_BAD_REQUEST,
+                'images 每项必须是 {"image_url": "公网 URL 或 data:URL"}',
+            )
+    channel = await _load_channel(model, db)
+    if not channel:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, f"未找到 model '{model}' 对应的通道")
+    return await route_image_edits(channel, body, db)
 
 
 @router.get("/models")

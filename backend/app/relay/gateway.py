@@ -19,6 +19,7 @@ import structlog
 from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import settings
 from app.core.security import decrypt_value
 from app.models import ApiKey, Channel, ChannelTier, KeyStatus
 from app.relay.accounting import write_call_log
@@ -1262,6 +1263,73 @@ async def route_embeddings(channel: Channel, body: dict, db: AsyncSession) -> JS
     )
 
 
+def _prompt_from_messages(messages) -> str:
+    """从 chat messages 里提取生图 prompt。
+
+    取最后一条含文本的消息（覆盖式赋值）；content 为分段数组时拼接
+    其中的文本段。agent 对话里最后一条 user 消息即作画指令。
+    """
+    prompt = ""
+    for m in messages or []:
+        if not isinstance(m, dict):
+            continue
+        content = m.get("content")
+        if isinstance(content, str):
+            prompt = content  # 取最后一条文本消息
+        elif isinstance(content, list):
+            parts = []
+            for seg in content:
+                if isinstance(seg, dict) and isinstance(seg.get("text"), str):
+                    parts.append(seg["text"])
+                elif isinstance(seg, dict) and isinstance(seg.get("type"), str) and seg.get("type") == "text":
+                    parts.append(str(seg.get("text", "")))
+            if parts:
+                prompt = " ".join(parts)
+    return prompt
+
+
+def collect_image_parts(messages) -> list[str]:
+    """从 chat messages 里收集参考图地址（image_url 段）。
+
+    OpenAI 多模态 content 里的 `{"type":"image_url","image_url":{"url":...}}`
+    段（http(s) URL 或 data:URL；Anthropic image block 在边缘翻译层已折成
+    该形态）。chat 入口分发到生图渠道时据此判断走文生图还是图生图。
+    """
+    urls: list[str] = []
+    for m in messages or []:
+        if not isinstance(m, dict):
+            continue
+        content = m.get("content")
+        if not isinstance(content, list):
+            continue
+        for seg in content:
+            if not (isinstance(seg, dict) and seg.get("type") == "image_url"):
+                continue
+            image_url = seg.get("image_url")
+            if isinstance(image_url, dict) and isinstance(image_url.get("url"), str) and image_url["url"]:
+                urls.append(image_url["url"])
+    return urls
+
+
+def _apply_sensenova_image_defaults(payload: dict, native_model: str, provider_slug: str) -> None:
+    """商汤生图参数的网关默认值（仅客户端未显式传时补入；他家生图不动）。
+
+    watermark：官方默认 true（打日日新 Logo 水印），但这是商汤私有参数，
+    标准 OpenAI 客户端（第三方生图 App 等）没有地方传，永远只能拿到带水印
+    的图。网关在未显式指定时补 settings.SENSENOVA_IMAGE_WATERMARK（默认
+    false=无水印）；显式传了的以客户端为准。无水印公测期免费、官方声明
+    将来转付费，届时改 env 回 true 即可恢复官方默认，不用改代码。
+    """
+    if "sensenova" not in (provider_slug or "").lower() and "sensenova-u" not in native_model.lower():
+        return
+    if "watermark" not in payload:
+        payload["watermark"] = settings.SENSENOVA_IMAGE_WATERMARK
+
+
+# 商汤 U 系列参考图上限（images/edits 的 images 数组最多 5 张，第 1 张为主编辑图）
+_IMAGE_EDITS_MAX_IMAGES = 5
+
+
 def _build_image_payload(body: dict, native_model: str, prefer_url: bool = False) -> dict:
     """构造 images/generations 请求体。
 
@@ -1277,22 +1345,7 @@ def _build_image_payload(body: dict, native_model: str, prefer_url: bool = False
     if prefer_url and not payload.get("response_format"):
         payload["response_format"] = "url"
     if not payload.get("prompt"):
-        prompt = ""
-        for m in payload.get("messages") or []:
-            if not isinstance(m, dict):
-                continue
-            content = m.get("content")
-            if isinstance(content, str):
-                prompt = content  # 取最后一条文本消息
-            elif isinstance(content, list):
-                parts = []
-                for seg in content:
-                    if isinstance(seg, dict) and isinstance(seg.get("text"), str):
-                        parts.append(seg["text"])
-                    elif isinstance(seg, dict) and isinstance(seg.get("type"), str) and seg.get("type") == "text":
-                        parts.append(str(seg.get("text", "")))
-                if parts:
-                    prompt = " ".join(parts)
+        prompt = _prompt_from_messages(payload.get("messages"))
         if not prompt:
             raise ValueError("无法从 messages 提取生图 prompt")
         payload["prompt"] = prompt
@@ -1301,6 +1354,61 @@ def _build_image_payload(body: dict, native_model: str, prefer_url: bool = False
     if "n" not in payload:
         payload["n"] = 1
     return payload
+
+
+def _build_image_edits_payload(body: dict, native_model: str, prefer_url: bool = False) -> dict:
+    """构造 images/edits 请求体（图生图，商汤 U 系列为首个上游）。
+
+    与 generations 同族：直连端点直接带 model/prompt/images；chat 入口分发
+    时从 messages 提取文本为 prompt、image_url 段为参考图。images 归一成
+    [{"image_url": "公网 URL 或 data:URL"}]，第 1 张为主编辑图；数量/形状
+    不合法直接拒绝，别浪费一次上游调用。
+    """
+    payload = dict(body)
+    payload["model"] = native_model
+    if prefer_url and not payload.get("response_format"):
+        payload["response_format"] = "url"
+    images = payload.get("images")
+    if not isinstance(images, list) or not images:
+        images = [{"image_url": u} for u in collect_image_parts(payload.get("messages"))]
+    if not images:
+        raise ValueError("图生图至少需要 1 张参考图（images[].image_url）")
+    if len(images) > _IMAGE_EDITS_MAX_IMAGES:
+        raise ValueError(f"参考图最多 {_IMAGE_EDITS_MAX_IMAGES} 张（商汤 U 系列上限）")
+    normalized = []
+    for item in images:
+        url = item.get("image_url") if isinstance(item, dict) else None
+        if not isinstance(url, str) or not url:
+            raise ValueError('images 每项必须是 {"image_url": "公网 URL 或 data:URL"}')
+        normalized.append({"image_url": url})
+    payload["images"] = normalized
+    if not payload.get("prompt"):
+        prompt = _prompt_from_messages(payload.get("messages"))
+        if not prompt:
+            raise ValueError("无法从 messages 提取生图 prompt")
+        payload["prompt"] = prompt
+    for key in ("messages", "stream", "max_tokens", "temperature", "top_p", "reasoning_effort", "thinking"):
+        payload.pop(key, None)
+    if "n" not in payload:
+        payload["n"] = 1
+    return payload
+
+
+def _image_usage(data: dict) -> dict | None:
+    """把商汤图片响应的 usage（input_tokens/output_tokens）折成 OpenAI 口径。
+
+    商汤图模型按 token 计费（usage 带 input/output_tokens），折算后 CallLog
+    才能按价表记账；上游没回 usage 的（其他生图家）返回 None，维持不计费。
+    """
+    u = data.get("usage")
+    if not isinstance(u, dict):
+        return None
+    if not (u.get("input_tokens") or u.get("output_tokens")):
+        return None
+    return {
+        "prompt_tokens": int(u.get("input_tokens") or 0),
+        "completion_tokens": int(u.get("output_tokens") or 0),
+    }
 
 
 def _wrap_image_as_chat(data: dict, virtual_model: str) -> dict:
@@ -1332,14 +1440,52 @@ def _wrap_image_as_chat(data: dict, virtual_model: str) -> dict:
     }
 
 
+async def route_image_request(
+    channel: Channel, body: dict, db: AsyncSession, wrap_as_chat: bool = False
+) -> JSONResponse:
+    """生图渠道统一入口（chat / Anthropic 自动分发用）。
+
+    消息里带参考图（image_url 段）→ images/edits（图生图），否则 →
+    images/generations（文生图）。客户端不需要知道生图端点长什么样：
+    发多模态消息就自动图生图，纯文本就文生图。
+    """
+    images = collect_image_parts(body.get("messages"))
+    if images:
+        if len(images) > _IMAGE_EDITS_MAX_IMAGES:
+            return JSONResponse(
+                status_code=400,
+                content={"error": {
+                    "message": f"参考图最多 {_IMAGE_EDITS_MAX_IMAGES} 张（商汤 U 系列上限）",
+                    "type": "invalid_request_error",
+                }},
+            )
+        return await route_image_edits(channel, body, db, wrap_as_chat=wrap_as_chat)
+    return await route_image_generations(channel, body, db, wrap_as_chat=wrap_as_chat)
+
+
 async def route_image_generations(
     channel: Channel, body: dict, db: AsyncSession, wrap_as_chat: bool = False
 ) -> JSONResponse:
-    """/v1/images/generations：复用同一套 Tier fallback + 池内负载均衡 + key 状态机。
+    """/v1/images/generations（文生图）。实现见 _route_image_upstream。"""
+    return await _route_image_upstream(channel, body, db, wrap_as_chat=wrap_as_chat, edits=False)
 
-    与 chat/embeddings 同构：按 (tier, key) 尝试序列逐个发上游，
-    命中可恢复错误就标状态并换下一个，成功/失败都写 CallLog。
-    图片生成不支持流式，超时给得更长（120s）。
+
+async def route_image_edits(
+    channel: Channel, body: dict, db: AsyncSession, wrap_as_chat: bool = False
+) -> JSONResponse:
+    """/v1/images/edits（图生图/改图）。实现见 _route_image_upstream。"""
+    return await _route_image_upstream(channel, body, db, wrap_as_chat=wrap_as_chat, edits=True)
+
+
+async def _route_image_upstream(
+    channel: Channel, body: dict, db: AsyncSession, *, wrap_as_chat: bool, edits: bool
+) -> JSONResponse:
+    """images/generations 与 images/edits 共用的转发编排。
+
+    复用同一套 Tier fallback + 池内负载均衡 + key 状态机：按 (tier, key)
+    尝试序列逐个发上游，命中可恢复错误就标状态并换下一个，成功/失败都写
+    CallLog。图片生成/编辑都不支持流式，超时给得更长（120s）。两个端点
+    仅差 URL 路径与载荷构造（edits 多一张参考图数组）。
     """
     virtual = channel.virtual_model
     affinity = routing_affinity(virtual, body)
@@ -1364,7 +1510,7 @@ async def route_image_generations(
         if not base:
             last_error = f"供应商 {tier.provider.slug} 缺少 base_url"
             continue
-        url = _join(base, "images/generations")
+        url = _join(base, "images/edits" if edits else "images/generations")
         try:
             raw = decrypt_value(key.key_value)
         except Exception:
@@ -1372,7 +1518,10 @@ async def route_image_generations(
             continue
 
         try:
-            payload = _build_image_payload(body, native, prefer_url=wrap_as_chat)
+            builder = _build_image_edits_payload if edits else _build_image_payload
+            payload = builder(body, native, prefer_url=wrap_as_chat)
+            # 商汤私有参数的网关默认值（watermark）：只补客户端没显式传的
+            _apply_sensenova_image_defaults(payload, native, tier.provider.slug)
         except ValueError as e:
             last_error = str(e)
             continue
@@ -1394,7 +1543,7 @@ async def route_image_generations(
                 key_id=key.id,
                 virtual_model=virtual,
                 native_model=native,
-                usage=None,
+                usage=_image_usage(data),
                 latency_ms=latency_ms,
                 status="success",
                 error=None,

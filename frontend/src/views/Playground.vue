@@ -125,11 +125,31 @@
           </n-form-item>
         </template>
       </n-form>
+      <n-form
+        v-if="isImage && isSensenova"
+        inline
+        label-placement="left"
+        :show-feedback="false"
+        class="param-row"
+        style="margin-top: 12px"
+      >
+        <n-form-item label="参考图">
+          <n-upload
+            v-model:file-list="refFileList"
+            :max="5"
+            list-type="image-card"
+            accept="image/png,image/jpeg,image/webp"
+            :default-upload="false"
+            @change="onRefChange"
+          />
+        </n-form-item>
+        <span class="ref-hint">最多 5 张，第 1 张为主编辑图；上传后即图生图</span>
+      </n-form>
       <n-input
         v-model:value="inputMessage"
         type="textarea"
         :rows="3"
-        :placeholder="isImage ? '图片描述（prompt）' : '输入消息'"
+        :placeholder="isImage ? (refImageCount ? '编辑指令（怎样修改参考图）' : '图片描述（prompt）') : '输入消息'"
         style="margin-top: 12px"
       />
       <div style="margin-top: 12px">
@@ -171,8 +191,8 @@
 import { computed, ref, onMounted } from 'vue'
 import {
   NButton, NInput, NInputNumber, NSelect, NForm, NFormItem,
-  NTag, NAlert, NIcon, NRadioGroup, NRadioButton, NSwitch,
-  useMessage, type SelectOption,
+  NTag, NAlert, NIcon, NRadioGroup, NRadioButton, NSwitch, NUpload,
+  useMessage, type SelectOption, type UploadFileInfo,
 } from 'naive-ui'
 import { CopyOutline } from '@vicons/ionicons5'
 import { api, type CallLogItem } from '@/api'
@@ -215,6 +235,9 @@ const imgFormat = ref('png')
 const imgWatermark = ref(false)
 const imgPromptExtend = ref(true)
 const imgSelfCorrection = ref(true)
+// 图生图参考图（最多 5 张，第 1 张为主编辑图）。浏览器本地读成 data URL，
+// 不经过任何第三方；发送时随 images[].image_url 直传网关
+const refFileList = ref<UploadFileInfo[]>([])
 const downloading = ref('')
 
 const sizeOptions = [
@@ -258,6 +281,37 @@ function stripImageMarkdown(text: string): string {
 
 const imgUrls = computed<string[]>(() => (reply.value ? extractImageUrls(reply.value) : []))
 const textReply = computed<string>(() => (reply.value ? stripImageMarkdown(reply.value) : ''))
+const refImageCount = computed(
+  () => refFileList.value.filter((f) => f.status !== 'removed' && f.file).length,
+)
+
+/** File → data URL：n-upload 的 image-card 缩略图与参考图载荷共用。 */
+function fileToDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result))
+    reader.onerror = () => reject(reader.error)
+    reader.readAsDataURL(file)
+  })
+}
+
+function onRefChange({ fileList }: { fileList: UploadFileInfo[] }) {
+  // 给新文件补上 data URL（缩略图渲染用）；发送时兜底重读，不依赖这里完成
+  for (const f of fileList) {
+    if (f.file && !f.url) {
+      fileToDataUrl(f.file).then((u) => { f.url = u }).catch(() => {})
+    }
+  }
+}
+
+async function readRefImages(): Promise<string[]> {
+  const urls: string[] = []
+  for (const f of refFileList.value) {
+    if (f.status === 'removed' || !f.file) continue
+    urls.push(f.url && f.url.startsWith('data:') ? f.url : await fileToDataUrl(f.file))
+  }
+  return urls
+}
 
 function onModelSelect(val: string) {
   selModel.value = val
@@ -306,7 +360,14 @@ async function send() {
         body.prompt_extend = imgPromptExtend.value
         body.self_correction = imgSelfCorrection.value
       }
-      const r = await api.gateway.images(body, gwToken.value)
+      const refImages = await readRefImages()
+      // 带参考图 → 图生图（/v1/images/edits），第 1 张为主编辑图
+      const r = refImages.length
+        ? await api.gateway.imageEdits(
+            { ...body, images: refImages.map((u) => ({ image_url: u })) },
+            gwToken.value,
+          )
+        : await api.gateway.images(body, gwToken.value)
       latency.value = Math.round(performance.now() - t0)
       // 统一折成 markdown，复用下面同一套解析/渲染/下载逻辑
       const urls = (r?.data || [])
@@ -318,10 +379,18 @@ async function send() {
         ? urls.map((u) => `![image](${u})`).join('\n')
         : '(未返回图片)'
     } else {
+      // 生图渠道 + 参考图：发多模态消息，网关识别 image_url 段自动转图生图
+      const refImages = isImage.value ? await readRefImages() : []
+      const content = refImages.length
+        ? [
+            { type: 'text', text: inputMessage.value.trim() },
+            ...refImages.map((u) => ({ type: 'image_url', image_url: { url: u } })),
+          ]
+        : inputMessage.value
       const r = await api.gateway.chat(
         {
           model: selModel.value,
-          messages: [{ role: 'user', content: inputMessage.value }],
+          messages: [{ role: 'user', content }],
           temperature: temperature.value,
           stream: false,
         },
@@ -487,5 +556,10 @@ onMounted(async () => {
   color: var(--app-text-secondary, #64748b);
   font-size: 12px;
   margin-top: 8px;
+}
+.ref-hint {
+  font-size: 12px;
+  color: var(--app-text-secondary, #64748b);
+  align-self: center;
 }
 </style>
