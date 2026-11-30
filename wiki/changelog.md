@@ -26,6 +26,10 @@
 
 - `gateway-api.md`：端点总览补 `/v1/images/edits`；§自动分发补「带参考图 → 图生图」；§6 计费行更新（usage 进 CallLog）+ 新增「网关代补的商汤默认值」段；新增 §6.2 图生图契约。
 
+**修复**
+
+- `fix(relay): 商汤平台按供应商钳制 max_tokens，根治 flash-lite 的 MaxTokens 400` — 实测证据：`sensenova-6.8-flash-lite` 从 2026-09-09 用至 2026-11-30 共 1454 次成功，12:28:14 起连续 `400 field MaxTokens invalid, should be in [1, 65536]`（首次出现该错误）。根因：ZCode 会把 `max_tokens` 随上下文动态调大（glm 上带过 128000），glm 系列接受，flash-lite 平台上限 65536，越界后每笔都 400 且换 key / 换层 / 降级都救不了（参数错误哪把 key 都一样），agent 客户端也没法自救。修法：`_clamp_max_tokens` 进 chat 载荷归一化链（`_strip_unsupported_params` → `_normalize_thinking` 之后），商汤渠道（base_url 含 `sensenova`）把 `max_tokens` 钳到 `SENSENOVA_MAX_TOKENS`（默认 65536，上限以内/非整数/没带一律不动；`0`——Anthropic 缓存预热语义——折成最小合法值 1；其它供应商如智谱原生不在钳制范围，128000 原样放行）。`max_tokens` 是上限不是实际生成量（实际输出远低于 65536），钳制不影响输出。5 个新用例（`test_upstream_limits.py`），全套 317 通过。
+
 ## [未发布] — 2026-11-28
 
 **新增**

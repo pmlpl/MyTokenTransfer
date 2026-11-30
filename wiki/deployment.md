@@ -253,6 +253,7 @@ python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().d
 | `MTT_RELAY_QUEUE_POLL_INTERVAL` | `0.5` | 排队轮询间隔（秒），建议 0.5~1 | 同上 |
 | `MTT_RELAY_QUEUE_MAX` | `32` | 同时排队的请求数上限，超限立即 429 + Retry-After | 同上 |
 | `SENSENOVA_IMAGE_WATERMARK` | `false` | 商汤生图 `watermark` 的网关默认值（客户端**没显式传**时补入；显式传了以客户端为准，仅商汤渠道生效）。官方默认 `true` = 打日日新 Logo 水印；无水印公测期免费、官方声明将来转付费，届时改回 `true` 即可恢复官方默认 | `relay/gateway.py` |
+| `SENSENOVA_MAX_TOKENS` | `65536` | 商汤平台 chat 的 `max_tokens` 钳制上限（flash-lite 实测 `[1, 65536]`）。ZCode 等客户端会把 `max_tokens` 随上下文调大，越界每笔 400 且 agent 无法自救；`max_tokens` 只是上限不是实际生成量，钳制不影响输出。其它供应商（智谱原生等）不在此钳制范围 | `relay/gateway.py` |
 
 > 这些变量 `docker-compose.yml` 的 `backend.environment` 已全部注入（`${...:-默认值}`，不填就用括号里的默认）。本地直跑 uvicorn 时也可写进 `backend/.env`——`token_bucket.py` 在 `os.environ` 缺失时会回退读该文件。
 
