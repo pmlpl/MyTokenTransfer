@@ -108,14 +108,37 @@ def _strip_unsupported_params(payload: dict, base_url: str) -> None:
         payload.pop("reasoning_effort", None)
 
 
+def _clamp_max_tokens(payload: dict, base_url: str) -> None:
+    """按供应商钳制 max_tokens，避免客户端带大 max_tokens 被上游 400。
+
+    ZCode 等客户端会把 max_tokens 随上下文动态调大（glm 上带过 128000），
+    商汤平台按模型设上限（flash-lite 实测 [1, 65536]），越界后每笔都 400，
+    且换 key / 换层 / 降级都救不了——agent 客户端也没法自救。max_tokens
+    是上限不是实际生成量（实际输出远低于 65536），钳到
+    SENSENOVA_MAX_TOKENS 不影响实际输出；其它供应商（智谱原生等）不动。
+    """
+    mt = payload.get("max_tokens")
+    if not isinstance(mt, int) or isinstance(mt, bool):
+        return
+    if "sensenova" not in (base_url or "").lower():
+        return
+    ceiling = settings.SENSENOVA_MAX_TOKENS
+    if mt > ceiling:
+        payload["max_tokens"] = ceiling
+    elif mt < 1:
+        # 上游区间是 [1, N]；0（Anthropic 缓存预热语义）折成最小合法值 1
+        payload["max_tokens"] = 1
+
+
 def _build_payload(body: dict, native_model: str, stream: bool, base_url: str = "") -> dict:
     """构造发给上游的请求体：透传 OpenAI 参数，覆盖 model/stream。"""
     payload = dict(body)
     payload["model"] = native_model
     payload["stream"] = stream
-    # 先按供应商剥离不兼容参数，再修正剩余的 thinking 组合
+    # 先按供应商剥离不兼容的参数，再修正剩余的 thinking 组合，最后钳 max_tokens
     _strip_unsupported_params(payload, base_url)
     _normalize_thinking(payload)
+    _clamp_max_tokens(payload, base_url)
     # 流式时尽量带上 usage 统计
     if stream and "stream_options" not in payload:
         payload["stream_options"] = {"include_usage": True}

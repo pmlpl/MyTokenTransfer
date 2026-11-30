@@ -365,3 +365,63 @@ def test_reserve_with_cache_and_output_cap_stays_sane():
     finally:
         gw._CACHE_RATIO.clear()
         gw._CACHE_RATIO.update(saved)
+
+
+# ── 4. 商汤平台 max_tokens 上限（2026-11-30 CallLog 实测 400） ──────
+
+def test_clamp_max_tokens_over_ceiling():
+    """ZCode 会把 max_tokens 随上下文调大（glm 上带过 128000），flash-lite
+    只接受 [1, 65536]，越界每笔都 400 且换 key 也救不了。max_tokens 是上限
+    不是实际生成量，钳到平台上限不影响输出。"""
+    payload = {"max_tokens": 128_000}
+    gw._clamp_max_tokens(payload, "https://token.sensenova.cn/v1")
+    assert payload["max_tokens"] == 65_536
+
+
+def test_clamp_max_tokens_respects_range_and_other_providers():
+    # 上限以内原样放行
+    payload = {"max_tokens": 32_000}
+    gw._clamp_max_tokens(payload, "https://token.sensenova.cn/v1")
+    assert payload["max_tokens"] == 32_000
+    # 其它供应商（智谱原生接受 128000）不钳
+    payload = {"max_tokens": 128_000}
+    gw._clamp_max_tokens(payload, "https://open.bigmodel.cn/api/paas/v4")
+    assert payload["max_tokens"] == 128_000
+    # 没带 max_tokens / 非整数 / 布尔一律不动
+    for body in ({"max_tokens": "big"}, {"max_tokens": True}, {}):
+        before = dict(body)
+        gw._clamp_max_tokens(body, "https://token.sensenova.cn/v1")
+        assert body == before
+
+
+def test_clamp_max_tokens_zero_becomes_one():
+    """上游区间是 [1, N]；Anthropic 的 max_tokens=0（缓存预热）走 OpenAI
+    通道没有对应语义，折成最小合法值 1 让请求过，别吃 400。"""
+    payload = {"max_tokens": 0}
+    gw._clamp_max_tokens(payload, "https://token.sensenova.cn/v1")
+    assert payload["max_tokens"] == 1
+
+
+def test_clamp_max_tokens_env_ceiling(monkeypatch):
+    """别的模型上限不同（比如更低）时改 SENSENOVA_MAX_TOKENS 即可，不用改代码。"""
+    from app.config import settings
+    monkeypatch.setattr(settings, "SENSENOVA_MAX_TOKENS", 32_768)
+    payload = {"max_tokens": 65_536}
+    gw._clamp_max_tokens(payload, "https://token.sensenova.cn/v1")
+    assert payload["max_tokens"] == 32_768
+
+
+def test_build_payload_applies_clamp_for_sensenova():
+    """整链回归：_build_payload（chat 实际走的构造器）里钳制生效。"""
+    payload = gw._build_payload(
+        {"max_tokens": 99_999, "messages": [{"role": "user", "content": "hi"}]},
+        "sensenova-6.8-flash-lite", stream=False,
+        base_url="https://token.sensenova.cn/v1",
+    )
+    assert payload["max_tokens"] == 65_536
+    # 智谱原生不在此钳制范围
+    payload2 = gw._build_payload(
+        {"max_tokens": 99_999, "messages": [{"role": "user", "content": "hi"}]},
+        "glm-5.3", stream=False, base_url="https://open.bigmodel.cn/api/paas/v4",
+    )
+    assert payload2["max_tokens"] == 99_999

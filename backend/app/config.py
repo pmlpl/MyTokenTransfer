@@ -28,9 +28,15 @@ class Settings(BaseSettings):
 
     # 商汤生图 watermark 的网关默认值（客户端未显式传时补入）。
     # 官方默认 true（打日日新 Logo 水印），但这是商汤私有参数，标准 OpenAI
-    # 客户端（第三方生图 App 等）没有地方传，永远只能拿到带水印图，只能由
+    # 客户端（第三方生图 App 等）没有地方传，永远只能拿到带水印的图，只能由
     # 网关代补。无水印公测期免费、官方声明将来转付费，届时改回 true 即可。
     SENSENOVA_IMAGE_WATERMARK: bool = False
+
+    # 商汤平台 chat 的 max_tokens 上限（flash-lite 实测 [1, 65536]，见 2026-11-30
+    # CallLog 的 400）。ZCode 等客户端会把 max_tokens 随上下文动态调大，越界后
+    # 每笔都 400 且 agent 无法自救；max_tokens 只是上限不是实际生成量，网关按
+    # 供应商钳制不影响实际输出。其它供应商（智谱原生等）不在此钳制范围。
+    SENSENOVA_MAX_TOKENS: int = 65536
 
 
 settings = Settings()
