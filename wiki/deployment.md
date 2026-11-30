@@ -252,6 +252,7 @@ python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().d
 | `MTT_RELAY_QUEUE_WAIT_BUDGET` | `25` | **网关内排队等待预算（秒）**：上游全限流时本请求在网关内等槽位的总上限，超预算立即 429 + Retry-After。勿配到 30 以上（下游 45s 量级单步超时） | `relay/gateway.py` |
 | `MTT_RELAY_QUEUE_POLL_INTERVAL` | `0.5` | 排队轮询间隔（秒），建议 0.5~1 | 同上 |
 | `MTT_RELAY_QUEUE_MAX` | `32` | 同时排队的请求数上限，超限立即 429 + Retry-After | 同上 |
+| `SENSENOVA_IMAGE_WATERMARK` | `false` | 商汤生图 `watermark` 的网关默认值（客户端**没显式传**时补入；显式传了以客户端为准，仅商汤渠道生效）。官方默认 `true` = 打日日新 Logo 水印；无水印公测期免费、官方声明将来转付费，届时改回 `true` 即可恢复官方默认 | `relay/gateway.py` |
 
 > 这些变量 `docker-compose.yml` 的 `backend.environment` 已全部注入（`${...:-默认值}`，不填就用括号里的默认）。本地直跑 uvicorn 时也可写进 `backend/.env`——`token_bucket.py` 在 `os.environ` 缺失时会回退读该文件。
 

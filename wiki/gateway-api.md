@@ -36,9 +36,10 @@ Auth     : Authorization: Bearer <GATEWAY_TOKEN>
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| `POST` | `/v1/chat/completions` | 对话补全（支持 `stream`）；生图渠道会自动分发到生图接口 |
+| `POST` | `/v1/chat/completions` | 对话补全（支持 `stream`）；生图渠道会自动分发到生图接口（消息带参考图 → 图生图，纯文本 → 文生图） |
 | `POST` | `/v1/embeddings` | 向量嵌入 |
-| `POST` | `/v1/images/generations` | 生图 |
+| `POST` | `/v1/images/generations` | 生图（文生图） |
+| `POST` | `/v1/images/edits` | 生图（图生图/改图，参考图 + 编辑指令） |
 | `GET` | `/v1/models` | 列出所有启用通道对应的虚拟模型（附 `context_length`） |
 | `POST` | `/v1/messages` | **Anthropic Messages 兼容**（支持 `stream`）；边缘翻译层转 OpenAI 格式走同一套管线，见第 8 节 |
 | `POST` | `/v1/messages/count_tokens` | Anthropic token 计数（粗略估算值） |
@@ -108,7 +109,7 @@ Retry-After: 20
 
 ### 生图渠道自动分发（本项目特有的行为）
 
-如果该通道的 `virtual_model` 或 `name` 含生图特征词，`/v1/chat/completions` **不会**报错，而是自动改走生图接口，并把图片 URL 包装成聊天响应返回：
+如果该通道的 `virtual_model` 或 `name` 含生图特征词，`/v1/chat/completions` **不会**报错，而是自动改走生图接口，并把图片 URL 包装成聊天响应返回。**消息带参考图（多模态 `image_url` 段）→ `images/edits`（图生图），纯文本 → `images/generations`（文生图）**：
 
 ```python
 # app/relay/capabilities.py —— 唯一事实源，relay 与 health_check 共用
@@ -119,7 +120,7 @@ IMAGE_MODEL_HINTS = (
 )
 ```
 
-设计意图：很多 agent 客户端只会调 `/chat/completions`，遇到生图模型却不知道要换端点。网关替它们识别并分发，**客户端无需改任何配置**。
+设计意图：很多 agent 客户端只会调 `/chat/completions`，遇到生图模型却不知道要换端点。网关替它们识别并分发，**客户端无需改任何配置**；发多模态消息（文本 + 图片）就自动图生图。
 
 ⚠️ 判定是**子串启发式**，不是权限表。如果虚拟模型名不含任何特征词（如把通道命名成 `sensenova-u1.6-lite` 但特征词表里没有 `sensenova-u`），`/chat/completions` 会把它当普通对话模型转发，上游会回 400。两个解法：往特征词表补该家族，或**直接调 `/v1/images/generations`**（该端点不做判定）。
 
@@ -169,19 +170,52 @@ curl http://127.0.0.1:8085/v1/images/generations \
 # → 网关转发到 https://token.sensenova.cn/v1/images/generations
 ```
 
-上游约束（网关不代改，客户端需自己守）：
+上游约束（网关不代改的项，客户端需自己守）：
 
 | 项 | 说明 |
 |---|---|
 | `n` | 商汤 U 系列**只支持 1**；网关仅在缺省时补 `1`，传大于 1 由上游回 400 |
 | `response_format` | 商汤默认 `b64_json`；要 URL 必须显式传 `url`（有效期 24h，不落库）。**经 chat 入口分发时网关会自动补 `url`**，直连本端点则不改写 |
 | 超时 | 网关硬编码 120s；4K + `self_correction=true` 接近上限，超时会切下一把 key 而非重试成功 |
-| 计费 | 生图响应带 `usage`（`input_tokens`/`output_tokens`/`images_count`），但网关写 `CallLog` 时 `usage=None`，**额度与成本统计里生图记为 0**（已知缺口） |
+| 计费 | 商汤生图响应带 `usage`（`input_tokens`/`output_tokens`），网关折成 `prompt_tokens`/`completion_tokens` 写 `CallLog` 记账（其他家上游不回 usage 则记 0） |
+
+**网关代补的商汤默认值**（仅客户端**没显式传**时生效，传了以客户端为准；只对商汤生图渠道生效，补给别家会吃 400）：
+
+- `watermark`：官方默认 `true`（打日日新 Logo 水印），但这是商汤私有参数，标准 OpenAI 客户端（第三方生图 App 等）没有地方传，永远只能拿到带水印的图。网关默认补 `SENSENOVA_IMAGE_WATERMARK`（默认 `false` = 无水印）。无水印公测期免费、官方声明将来转付费，届时在 `.env` 改回 `true` 即可恢复官方默认。
 
 验证路径有两条，别只看一条：
 
-- **Playground 页**（管理台 → Playground）：选中生图模型后会出现参数面板（尺寸 / 张数 / 商汤专用的格式、水印、润色、自修正），并可在「images/generations」与「chat 自动分发」两个端点间切换 —— 前者验端点，后者验分发。结果直接渲染成图并可下载。
+- **Playground 页**（管理台 → Playground）：选中生图模型后会出现参数面板（尺寸 / 张数 / 商汤专用的格式、水印、润色、自修正 + **参考图上传**，上传后即图生图），并可在「images/generations」与「chat 自动分发」两个端点间切换 —— 前者验端点，后者验分发。结果直接渲染成图并可下载。
 - **curl 直连 `/v1/images/generations`**：验证的是**端点本身**，能带全参数。两条都通才算链路没问题。
+
+---
+
+## 6.2 `POST /v1/images/edits`（图生图/改图）
+
+参考图 + 编辑指令 → 改图。首个上游是商汤日日新 U 系列（如 `sensenova-u1.6-lite`），走其 OpenAI 兼容基址下的 `POST {base_url}/images/edits`。
+
+```bash
+curl http://127.0.0.1:8085/v1/images/edits \
+  -H "Authorization: Bearer $GATEWAY_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"sensenova-u1.6-lite","prompt":"把背景换成雪山","images":[{"image_url":"https://example.com/a.png"}]}'
+```
+
+请求体（JSON，**不是** OpenAI 官方 edits 的 multipart —— 商汤这个端点是 JSON 形状，网关对齐商汤）：
+
+| 字段 | 说明 |
+|---|---|
+| `model` | 生图虚拟模型名（必填） |
+| `prompt` | 编辑指令（必填；也支持文字描述区域定位式改图） |
+| `images` | 参考图数组（必填），每项 `{"image_url": "..."}`：**公网 URL** 或**完整 Data URL**（`data:image/png;base64,...`，裸 base64 不认）。**最多 5 张，第 1 张为主编辑图** |
+| 其余 | 与 `/v1/images/generations` 相同（`size` 默认 `auto` = 自动适配主图、`response_format`、`output_format`、`watermark`、`prompt_extend`、`self_correction`） |
+
+行为要点：
+
+- **载荷归一**：`images` 每项会被归一成 `{"image_url": ...}`；缺图 / 空 / 超 5 张 / 形状不对一律 400，不烧上游调用
+- **chat / Anthropic 入口智能分发**：`/v1/chat/completions` 与 `/v1/messages` 的消息里带 `image_url` 段（Anthropic image block 在边缘翻译层折成该形态）→ 自动改投本端点；纯文本消息仍走 `images/generations`（行为不变）
+- **无 strength/mask**：U 系列是原生多模态自回归路线（不是扩散模型套壳），编辑力度全靠文字指令描述
+- 认证、Tier fallback、key 池、错误分类、`watermark` 默认值等与 `/v1/images/generations` 完全一致（同一套编排，仅 URL 与载荷构造不同）
 
 ---
 

@@ -36,7 +36,7 @@
 | 能力 | 说明 |
 | --- | --- |
 | 多账号密钥统一管理 | Fernet 静态加密存储、掩码展示、分组、标签、权重、批量健康测试 |
-| OpenAI 兼容转发 | `/v1/chat/completions`（含流式 SSE）、`/v1/embeddings`、`/v1/images/generations`、`/v1/models` |
+| OpenAI 兼容转发 | `/v1/chat/completions`（含流式 SSE）、`/v1/embeddings`、`/v1/images/generations`（文生图）、`/v1/images/edits`（图生图）、`/v1/models` |
 | Anthropic 兼容转发 | `/v1/messages`（含流式 SSE）+ `/v1/messages/count_tokens`：anthropic SDK / Claude Code 直连 |
 | 多账号密钥池 + 五级兜底 | 见 [调度与兜底](#调度与兜底)；支持跨供应商 fallback（带虚拟模型 → 原生模型名映射） |
 | 密钥 × 模型细粒度状态 | 状态不再只有「整把 key 好坏」，而是落到 (key, 模型) 维度：某模型积分池 429 只冷却该组合 |
@@ -318,11 +318,17 @@ curl http://127.0.0.1:8085/v1/embeddings \
   -H "Content-Type: application/json" \
   -d '{"model":"<embedding 虚拟模型名>","input":["hello","world"]}'
 
-# 生图
+# 生图（文生图）
 curl http://127.0.0.1:8085/v1/images/generations \
   -H "Authorization: Bearer $GATEWAY_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"model":"<生图虚拟模型名>","prompt":"一只戴宇航头盔的柴犬","n":1}'
+
+# 生图（图生图：参考图 + 编辑指令，images 最多 5 张、第 1 张为主编辑图）
+curl http://127.0.0.1:8085/v1/images/edits \
+  -H "Authorization: Bearer $GATEWAY_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"sensenova-u1.6-lite","prompt":"把背景换成雪山","images":[{"image_url":"https://example.com/a.png"}]}'
 ```
 
 ### 3. Python（openai SDK）
@@ -457,7 +463,7 @@ Base URL: http://<Tailscale-IP>:<WEB_PORT>/v1     # 管理台 Playground 页的�
 MyTokenTransfer/
 ├─ backend/
 │  ├─ app/
-│  │  ├─ api/            # 46 个管理台 + 网关端点（auth/keys/providers/groups/
+│  │  ├─ api/            # 47 个管理台 + 网关端点（auth/keys/providers/groups/
 │  │  │                  #   channels/pricing/logs/alerts/settings/dashboard/relay/anthropic）
 │  │  ├─ core/           # config / deps(鉴权) / security(加解密) / scheduler / structlog
 │  │  ├─ models/         # 12 张 SQLAlchemy 表
@@ -467,7 +473,7 @@ MyTokenTransfer/
 │  │  ├─ services/       # health_check / alerts / usage / key(导入导出)
 │  │  ├─ alembic/        # 数据库迁移（8 个版本）
 │  │  └─ main.py         # FastAPI 装配：路由注册 / CORS / lifespan / GET /health
-│  ├─ tests/             # 16 个测试文件，283 个用例，内存 SQLite
+│  ├─ tests/             # 17 个测试文件，312 个用例，内存 SQLite
 │  ├─ Dockerfile         # 多阶段构建（builder → runtime）
 │  ├─ entrypoint.sh      # 等 DB → alembic upgrade head → uvicorn
 │  └─ pyproject.toml

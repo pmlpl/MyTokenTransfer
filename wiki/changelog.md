@@ -16,6 +16,16 @@
 
 ---
 
+## [未发布] — 2026-11-30
+
+**新增**
+
+- `feat(relay): 图生图链路 /v1/images/edits + 商汤生图默认无水印` — 两个动机：(1) 日日新 U1.6 Lite 官方同时支持文生图与图生图（`POST {base}/images/edits`），网关此前只接了文生图，多模态消息里的 `image_url` 段在分发时被直接丢弃；(2) `watermark` 是商汤私有参数（官方默认 `true` = 打日日新 Logo 水印），标准 OpenAI 客户端（第三方生图 App，只会说标准协议）没有地方传，永远只能拿到带水印的图。改动：新增 `POST /v1/images/edits`（JSON 进出，对齐商汤形状而非 OpenAI 官方 edits 的 multipart：`images[]` 每项 `{"image_url": 公网 URL 或完整 data:URL}`，最多 5 张、第 1 张为主编辑图，缺图/形状不对/超上限一律 400 不烧上游）；`route_image_edits` 与 generations 共用同一套编排（`_route_image_upstream`，仅差 URL 与载荷构造，Tier fallback / key 池 / 错误分类 / CallLog 照旧）；chat 与 Anthropic 入口智能分发（消息带 `image_url` 段 → 自动改投 edits，纯文本 → 仍走 generations 行为不变；Anthropic image block 在边缘翻译层已折成 data URL，天然可用）；商汤生图参数的网关默认值（客户端**没显式传** `watermark` 时补 `SENSENOVA_IMAGE_WATERMARK`，默认 `false` = 无水印；显式传了以客户端为准；只对商汤渠道生效，补给别家会吃 400；无水印公测期免费、官方声明将来转付费，届时改 env 回 `true` 即可恢复官方默认）；商汤图片响应 `usage`（`input_tokens`/`output_tokens`）折成 OpenAI 口径进 CallLog（此前 `usage=None`，额度与成本统计里生图记 0）。Playground 生图面板加参考图上传（`n-upload`，浏览器本地读 data URL，最多 5 张；images 路径带图自动改调 edits，chat 分发路径发多模态消息）。25 个新用例（`test_image_payload.py` 扩展 + 新文件 `test_image_edits_endpoint.py`），全套 312 通过。
+
+**文档**
+
+- `gateway-api.md`：端点总览补 `/v1/images/edits`；§自动分发补「带参考图 → 图生图」；§6 计费行更新（usage 进 CallLog）+ 新增「网关代补的商汤默认值」段；新增 §6.2 图生图契约。
+
 ## [未发布] — 2026-11-28
 
 **新增**
